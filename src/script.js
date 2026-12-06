@@ -6854,11 +6854,9 @@ function concludePeace(n1, n2, type) {
         }
     }
 
-    // 大規模国家モードでは、複数国が同じ敗戦国と戦っている場合、
-    // 二国間講和を連続して適用せず「合同講和会議」として一度に処理する。
-    // これにより、戦前の勢力圏をなるべく維持したまま、山・河川をまたぐ
-    // 不自然な飛び地を作らずに戦勝国へ領土を配分できる。
-    if (resolveMegaPeaceConference(winner, loser, type)) return;
+    // 複数国が参加する戦争では、二国間講和を連続して適用せず
+    // 「合同講和会議」として戦争全体を一度に処理する。
+    if (resolvePeaceConference(winner, loser, type)) return;
 
     // 徹底抗戦シナリオ: 完全決着(傀儡化)以外はすべて拒否して戦争継続
     if (activeScenario === 'TOTALLER_KRIEG') {
@@ -7289,20 +7287,67 @@ function concludePeace(n1, n2, type) {
 }
 
 /**
- * 大規模国家モードの合同講和会議。
- * 戦勝国が二国以上いるときだけ発動し、敗戦国の領土を戦勝国の
+ * 複数国戦争の合同講和会議。
+ * 戦勝国が複数いる場合や同盟対同盟の戦争で発動し、敗戦国の領土を戦勝国の
  * 既存国境からの多始点拡張で分配する。PUPPET の場合は首都周辺を
  * 敗戦国の残存国家として残し、それ以外の講和条件は従来処理に任せる。
  */
-function resolveMegaPeaceConference(initialWinner, defeated, type) {
-    if (activeScenario !== 'MEGA_NATIONS' || !initialWinner || !defeated ||
-        initialWinner.isDead || defeated.isDead ||
-        type !== 'PUPPET') return false;
+function resolvePeaceConference(initialWinner, defeated, type) {
+    if (!initialWinner || !defeated || initialWinner.isDead || defeated.isDead ||
+        activeScenario === 'TOTALLER_KRIEG') return false;
+
+    const participants = [];
+    const visited = new Set();
+    const queue = [initialWinner.id, defeated.id];
+    while (queue.length) {
+        const id = queue.shift();
+        if (visited.has(id)) continue;
+        visited.add(id);
+        const nation = nations.find(n => n.id === id);
+        if (!nation || nation.isDead) continue;
+        participants.push(nation);
+        nation.atWarWith.forEach(enemyId => {
+            if (!visited.has(enemyId)) queue.push(enemyId);
+        });
+    }
+    if (participants.length < 3) return false;
+
+    const defeatedSide = defeated.allianceId !== -1
+        ? participants.filter(n => n.allianceId === defeated.allianceId)
+        : [defeated];
+    const coalition = participants.filter(n => !defeatedSide.includes(n));
+    if (coalition.length === 0) return false;
+
+    defeatedSide.forEach(target => {
+        if (!target.isDead) resolveSinglePeaceConference(initialWinner, target, type);
+    });
+    participants.forEach(n => {
+        n.atWarWith = n.atWarWith.filter(id => !participants.some(p => p.id === id));
+        if (n.warStartedAt) participants.forEach(p => delete n.warStartedAt[p.id]);
+    });
+    log(`合同講和会議: ${participants.map(n => n.name).join('、')}が戦争全体の終戦条件を一括決定しました。`, 'log-peace');
+    return true;
+}
+
+function resolveSinglePeaceConference(initialWinner, defeated, type) {
+    if (!initialWinner || !defeated || initialWinner.isDead || defeated.isDead) return false;
 
     const coalition = nations.filter(n =>
         !n.isDead && n.id !== defeated.id && n.atWarWith.includes(defeated.id)
     );
-    if (!coalition.includes(initialWinner) || coalition.length < 2) return false;
+    if (!coalition.includes(initialWinner) || coalition.length < 1) return false;
+
+    // 白紙講和・限定講和は、領土処理をせず会議による一括停戦だけを行う。
+    if (type !== 'PUPPET') {
+        coalition.forEach(n => {
+            n.atWarWith = n.atWarWith.filter(id => id !== defeated.id);
+            if (n.warStartedAt) delete n.warStartedAt[defeated.id];
+        });
+        defeated.atWarWith = defeated.atWarWith.filter(id => !coalition.some(n => n.id === id));
+        if (defeated.warStartedAt) coalition.forEach(n => delete defeated.warStartedAt[n.id]);
+        defeated.addHistory(`合同講和会議: ${coalition.map(n => n.name).join('、')}と停戦`);
+        return true;
+    }
 
     const originalTiles = [...defeated.tiles];
     if (originalTiles.length < 2) return false;
