@@ -6854,6 +6854,12 @@ function concludePeace(n1, n2, type) {
         }
     }
 
+    // 大規模国家モードでは、複数国が同じ敗戦国と戦っている場合、
+    // 二国間講和を連続して適用せず「合同講和会議」として一度に処理する。
+    // これにより、戦前の勢力圏をなるべく維持したまま、山・河川をまたぐ
+    // 不自然な飛び地を作らずに戦勝国へ領土を配分できる。
+    if (resolveMegaPeaceConference(winner, loser, type)) return;
+
     // 徹底抗戦シナリオ: 完全決着(傀儡化)以外はすべて拒否して戦争継続
     if (activeScenario === 'TOTALLER_KRIEG') {
         if (type !== 'PUPPET') {
@@ -7280,6 +7286,175 @@ function concludePeace(n1, n2, type) {
 
     // どの講和条件でも、戦争で残った別大陸の内陸飛び地を近隣国へ売却する。
     sellIsolatedEnclaves("講和");
+}
+
+/**
+ * 大規模国家モードの合同講和会議。
+ * 戦勝国が二国以上いるときだけ発動し、敗戦国の領土を戦勝国の
+ * 既存国境からの多始点拡張で分配する。PUPPET の場合は首都周辺を
+ * 敗戦国の残存国家として残し、それ以外の講和条件は従来処理に任せる。
+ */
+function resolveMegaPeaceConference(initialWinner, defeated, type) {
+    if (activeScenario !== 'MEGA_NATIONS' || !initialWinner || !defeated ||
+        initialWinner.isDead || defeated.isDead ||
+        type !== 'PUPPET') return false;
+
+    const coalition = nations.filter(n =>
+        !n.isDead && n.id !== defeated.id && n.atWarWith.includes(defeated.id)
+    );
+    if (!coalition.includes(initialWinner) || coalition.length < 2) return false;
+
+    const originalTiles = [...defeated.tiles];
+    if (originalTiles.length < 2) return false;
+
+    // PUPPET は首都とその周辺を残す。小国・首都を失っている国は消滅させる。
+    let rumpTiles = new Set();
+    const canKeepRump = type === 'PUPPET' && defeated.cities.length >= 2 && originalTiles.length >= 80;
+    if (canKeepRump) {
+        const capital = defeated.cities[0]?.tileIdx ?? originalTiles[0];
+        const keepCount = Math.max(1, Math.floor(originalTiles.length * 0.35));
+        const queue = [capital];
+        rumpTiles.add(capital);
+        for (let head = 0; head < queue.length && rumpTiles.size < keepCount; head++) {
+            const tile = queue[head];
+            const x = tile % width, y = Math.floor(tile / width);
+            for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+                const nx = x + dx, ny = y + dy;
+                if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+                const next = ny * width + nx;
+                if (ownerGrid[next] === defeated.id && !rumpTiles.has(next)) {
+                    rumpTiles.add(next);
+                    queue.push(next);
+                    if (rumpTiles.size >= keepCount) break;
+                }
+            }
+        }
+    }
+
+    const distributable = originalTiles.filter(t => !rumpTiles.has(t));
+    if (distributable.length === 0) return false;
+
+    // 戦前から接していた国境を種にする。接触していない国は重心を種にし、
+    // 既存の位置関係が大きく崩れないようにする。
+    const seeds = new Map(coalition.map(n => [n.id, []]));
+    const targetSet = new Set(distributable);
+    distributable.forEach(tile => {
+        const x = tile % width, y = Math.floor(tile / width);
+        for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+            const nx = x + dx, ny = y + dy;
+            if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+            const owner = ownerGrid[ny * width + nx];
+            const nation = coalition.find(n => n.id === owner);
+            if (nation) seeds.get(nation.id).push(tile);
+        }
+    });
+    coalition.forEach(n => {
+        if (seeds.get(n.id).length === 0) {
+            const c = n.visualCentroid || n.centroid;
+            let nearest = distributable[0];
+            let best = Infinity;
+            distributable.forEach(tile => {
+                const x = tile % width, y = Math.floor(tile / width);
+                const d = (x - c.x) ** 2 + (y - c.y) ** 2;
+                if (d < best) { best = d; nearest = tile; }
+            });
+            seeds.get(n.id).push(nearest);
+        }
+    });
+
+    // 多始点ダイクストラ。山・大河を越える境界を避け、滑らかな国境にする。
+    const ownerByTile = new Map();
+    const costByTile = new Map();
+    const frontier = [];
+    coalition.forEach(n => seeds.get(n.id).forEach(tile => {
+        if (!targetSet.has(tile)) return;
+        if (!costByTile.has(tile)) {
+            costByTile.set(tile, 0);
+            ownerByTile.set(tile, n.id);
+            frontier.push({ tile, cost: 0, owner: n.id });
+        }
+    }));
+    while (frontier.length) {
+        frontier.sort((a, b) => b.cost - a.cost);
+        const current = frontier.pop();
+        if (current.cost !== costByTile.get(current.tile) || current.owner !== ownerByTile.get(current.tile)) continue;
+        const x = current.tile % width, y = Math.floor(current.tile / width);
+        for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+            const nx = x + dx, ny = y + dy;
+            if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+            const next = ny * width + nx;
+            if (!targetSet.has(next)) continue;
+            const terrain = grid[next];
+            const step = terrain === 2 ? 5 : (terrain === 4 ? 4 : (terrain === 3 ? 3 : 1));
+            const nextCost = current.cost + step;
+            if (!costByTile.has(next) || nextCost < costByTile.get(next)) {
+                costByTile.set(next, nextCost);
+                ownerByTile.set(next, current.owner);
+                frontier.push({ tile: next, cost: nextCost, owner: current.owner });
+            }
+        }
+    }
+
+    coalition.forEach(n => { n.tiles = n.tiles.filter(t => !targetSet.has(t)); });
+    defeated.tiles = [...rumpTiles];
+    originalTiles.forEach(tile => {
+        if (rumpTiles.has(tile)) {
+            ownerGrid[tile] = defeated.id;
+            return;
+        }
+        const ownerId = ownerByTile.get(tile) ?? initialWinner.id;
+        ownerGrid[tile] = ownerId;
+        const nation = coalition.find(n => n.id === ownerId) || initialWinner;
+        nation.tiles.push(tile);
+    });
+
+    coalition.forEach(n => {
+        n.cities = n.cities.filter(city => !targetSet.has(city.tileIdx));
+    });
+    const remainingCities = [];
+    defeated.cities.forEach(city => {
+        if (rumpTiles.has(city.tileIdx)) {
+            city.nationId = defeated.id;
+            remainingCities.push(city);
+        } else {
+            const ownerId = ownerByTile.get(city.tileIdx) ?? initialWinner.id;
+            const nation = coalition.find(n => n.id === ownerId) || initialWinner;
+            city.nationId = nation.id;
+            nation.cities.push(city);
+        }
+    });
+    defeated.cities = remainingCities;
+
+    const master = coalition.reduce((best, n) =>
+        n.getMilitaryPower() > best.getMilitaryPower() ? n : best, initialWinner);
+    if (canKeepRump) {
+        defeated.isPuppet = true;
+        defeated.masterId = master.id;
+        defeated.puppetSince = year;
+        defeated.stability = 50;
+        master.relations[defeated.id] = 100;
+        defeated.relations[master.id] = 100;
+    } else {
+        defeated.isDead = true;
+        defeated.pop = 0;
+        defeated.cities = [];
+    }
+
+    coalition.forEach(n => {
+        n.atWarWith = n.atWarWith.filter(id => id !== defeated.id);
+        if (n.warStartedAt) delete n.warStartedAt[defeated.id];
+        n.updateCentroid();
+    });
+    defeated.atWarWith = defeated.atWarWith.filter(id => !coalition.some(n => n.id === id));
+    if (defeated.warStartedAt) coalition.forEach(n => delete defeated.warStartedAt[n.id]);
+    defeated.updateCentroid();
+    mapDirty = true;
+
+    const result = canKeepRump ? `分割傀儡化（${coalition.length}カ国）` : `分割併合・国家消滅（${coalition.length}カ国）`;
+    log(`講和会議: ${coalition.map(n => n.name).join('、')}が${defeated.name}の戦後処理を合同決定。${result}。`, 'log-war');
+    coalition.forEach(n => n.addHistory(`合同講和会議: ${defeated.name}の戦後処理に参加`));
+    defeated.addHistory(canKeepRump ? '合同講和会議: 分割され傀儡国となる' : '合同講和会議: 国家消滅・分割併合');
+    return true;
 }
 
 function getHueFromColor(colorStr) {
