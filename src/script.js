@@ -3462,6 +3462,50 @@ function drawReinforcementLine(ctx, x1, y1, x2, y2, color) {
     ctx.restore();
 }
 
+// 前線に配備されている兵力を、国全体の兵力から概算する。
+// 軍事密度グリッドがある場合はその分布を優先し、初期化直後など密度が
+// まだない場合は前線タイルの割合を使う。
+function getFrontlineDeployedSoldiers(nation, enemyId, isNaval = false) {
+    if (!nation || nation.soldiers <= 0) return 0;
+
+    const frontlineTiles = nation.tiles.filter(tileIdx => {
+        const x = tileIdx % width;
+        const y = Math.floor(tileIdx / width);
+        return [[0, 1], [0, -1], [1, 0], [-1, 0]].some(([dx, dy]) => {
+            const nx = x + dx;
+            const ny = y + dy;
+            return nx >= 0 && nx < width && ny >= 0 && ny < height
+                && ownerGrid[ny * width + nx] === enemyId;
+        });
+    });
+
+    // 海上作戦には隣接する前線タイルがないため、上陸作戦に割り当てる
+    // 戦力を全軍の一定割合として扱う。
+    if (frontlineTiles.length === 0) {
+        return Math.floor(nation.soldiers * (isNaval ? 0.2 : 0.1));
+    }
+
+    const frontlineWeight = frontlineTiles.reduce((sum, tileIdx) => sum + (militaryGrid[tileIdx] || 0), 0);
+    const totalWeight = nation.tiles.reduce((sum, tileIdx) => sum + (militaryGrid[tileIdx] || 0), 0);
+    const distributionRatio = totalWeight > 0
+        ? frontlineWeight / totalWeight
+        : frontlineTiles.length / Math.max(1, nation.tiles.length);
+    const deploymentRatio = clamp(distributionRatio * 1.25, 0.1, 0.9);
+    return Math.floor(nation.soldiers * deploymentRatio);
+}
+
+function drawFrontlineForceLabel(ctx, x, y, attacker, defender, isNaval) {
+    const attackerForces = getFrontlineDeployedSoldiers(attacker, defender.id, isNaval);
+    const defenderForces = getFrontlineDeployedSoldiers(defender, attacker.id, false);
+    drawTacticalLabel(
+        ctx,
+        x,
+        y,
+        `攻 ${formatNum(attackerForces)} / 防 ${formatNum(defenderForces)}`,
+        isNaval ? "rgba(0, 240, 255, 0.85)" : "rgba(255, 59, 48, 0.85)"
+    );
+}
+
 function renderTacticalPlans(ctx, offsetX, offsetY) {
     if (zoomLevel <= 1.2 || isDrawing) return;
 
@@ -3535,10 +3579,10 @@ function renderTacticalPlans(ctx, offsetX, offsetY) {
                     ty = offsetY + defender.visualCentroid.y * TILE_SIZE;
                 }
                 
-                // Draw land invasion arrow (Red)
-                drawTacticalArrow(ctx, ax, ay, tx, ty, "rgba(255, 59, 48, 0.85)", getOperationName(attacker, defender), false);
+                // 矢印の代わりに、この戦線の攻撃側／防御側の配備兵力を表示する。
+                drawFrontlineForceLabel(ctx, (ax + tx) / 2, (ay + ty) / 2, attacker, defender, false);
             } else if (canNavalInvade) {
-                // Curved amphibious arrow from closest coastal city of attacker to closest coastal city of defender
+                // 上陸戦線の表示位置を、攻撃側と防御側の最寄りの沿岸都市から決める。
                 let startCity = attacker.cities[0];
                 let endCity = defender.cities[0];
                 
@@ -3571,8 +3615,10 @@ function renderTacticalPlans(ctx, offsetX, offsetY) {
                     ty = offsetY + Math.floor(endCity.tileIdx / width) * TILE_SIZE + TILE_SIZE / 2;
                 }
                 
-                // Draw amphibious landing curved arrow (Cyan)
-                drawTacticalArrow(ctx, sx, sy, tx, ty, "rgba(0, 240, 255, 0.85)", getOperationName(attacker, defender), true);
+                // 上陸作戦も矢印ではなく、海上戦線の配備兵力を表示する。
+                const midX = (sx + tx) / 2;
+                const midY = (sy + ty) / 2 - Math.abs(sx - tx) * 0.075 - 5;
+                drawFrontlineForceLabel(ctx, midX, midY, attacker, defender, true);
             }
         });
     });
