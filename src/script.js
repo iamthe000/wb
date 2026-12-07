@@ -3393,6 +3393,81 @@ function drawTacticalLabel(ctx, x, y, label, color) {
     ctx.restore();
 }
 
+// 戦線の数値は小さなパネルに入れず、攻撃側・防御側それぞれの領土側に
+// 数字だけを置く。国境の上に文字が重ならないよう、黒い縁取りだけを使う。
+function drawFrontlineForceNumber(ctx, x, y, force, color) {
+    const label = formatNum(force);
+    ctx.save();
+    ctx.font = 'bold 10px "Segoe UI", "Yu Gothic", "SimHei", sans-serif';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.lineJoin = "round";
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = "rgba(0, 0, 0, 0.9)";
+    ctx.strokeText(label, x, y);
+    ctx.fillStyle = color || "#ffffff";
+    ctx.fillText(label, x, y);
+    ctx.restore();
+}
+
+function getBorderPair(attacker, defender) {
+    const borderPairs = [];
+    const defenderTiles = new Set(defender.tiles);
+
+    attacker.tiles.forEach(tileIdx => {
+        const x = tileIdx % width;
+        const y = Math.floor(tileIdx / width);
+        [[0, 1], [0, -1], [1, 0], [-1, 0]].forEach(([dx, dy]) => {
+            const nx = x + dx;
+            const ny = y + dy;
+            const neighborIdx = ny * width + nx;
+            if (nx >= 0 && nx < width && ny >= 0 && ny < height && defenderTiles.has(neighborIdx)) {
+                borderPairs.push({ attacker: tileIdx, defender: neighborIdx });
+            }
+        });
+    });
+
+    if (borderPairs.length === 0) return null;
+
+    const centerX = (attacker.visualCentroid.x + defender.visualCentroid.x) / 2;
+    const centerY = (attacker.visualCentroid.y + defender.visualCentroid.y) / 2;
+    return borderPairs.reduce((closest, pair) => {
+        const px = ((pair.attacker % width) + (pair.defender % width)) / 2;
+        const py = (Math.floor(pair.attacker / width) + Math.floor(pair.defender / width)) / 2;
+        const distance = (px - centerX) ** 2 + (py - centerY) ** 2;
+        return !closest || distance < closest.distance ? { ...pair, distance } : closest;
+    }, null);
+}
+
+function drawLandFrontlineForceNumbers(ctx, attacker, defender, offsetX, offsetY) {
+    const borderPair = getBorderPair(attacker, defender);
+    if (!borderPair) return;
+
+    const borderX = offsetX + ((borderPair.attacker % width) + (borderPair.defender % width) + 1) * TILE_SIZE / 2;
+    const borderY = offsetY + (Math.floor(borderPair.attacker / width) + Math.floor(borderPair.defender / width) + 1) * TILE_SIZE / 2;
+    const dx = defender.visualCentroid.x - attacker.visualCentroid.x;
+    const dy = defender.visualCentroid.y - attacker.visualCentroid.y;
+    const length = Math.hypot(dx, dy) || 1;
+    const separation = TILE_SIZE * 0.7;
+    const normalX = dx / length * separation;
+    const normalY = dy / length * separation;
+
+    drawFrontlineForceNumber(
+        ctx,
+        borderX - normalX,
+        borderY - normalY,
+        getFrontlineDeployedSoldiers(attacker, defender.id),
+        attacker.color
+    );
+    drawFrontlineForceNumber(
+        ctx,
+        borderX + normalX,
+        borderY + normalY,
+        getFrontlineDeployedSoldiers(defender, attacker.id),
+        defender.color
+    );
+}
+
 function drawTacticalArrow(ctx, x1, y1, x2, y2, color, label, isAmphibious) {
     ctx.save();
     
@@ -3497,13 +3572,14 @@ function getFrontlineDeployedSoldiers(nation, enemyId, isNaval = false) {
 function drawFrontlineForceLabel(ctx, x, y, attacker, defender, isNaval) {
     const attackerForces = getFrontlineDeployedSoldiers(attacker, defender.id, isNaval);
     const defenderForces = getFrontlineDeployedSoldiers(defender, attacker.id, false);
-    drawTacticalLabel(
-        ctx,
-        x,
-        y,
-        `攻 ${formatNum(attackerForces)} / 防 ${formatNum(defenderForces)}`,
-        isNaval ? "rgba(0, 240, 255, 0.85)" : "rgba(255, 59, 48, 0.85)"
-    );
+    const dx = defender.visualCentroid.x - attacker.visualCentroid.x;
+    const dy = defender.visualCentroid.y - attacker.visualCentroid.y;
+    const length = Math.hypot(dx, dy) || 1;
+    const separation = TILE_SIZE * 1.3;
+    const normalX = dx / length * separation;
+    const normalY = dy / length * separation;
+    drawFrontlineForceNumber(ctx, x - normalX, y - normalY, attackerForces, attacker.color);
+    drawFrontlineForceNumber(ctx, x + normalX, y + normalY, defenderForces, defender.color);
 }
 
 function renderTacticalPlans(ctx, offsetX, offsetY) {
@@ -3542,11 +3618,6 @@ function renderTacticalPlans(ctx, offsetX, offsetY) {
             // Only render if either attacker or defender is the selected nation
             if (attacker.id !== selectedNationId && defender.id !== selectedNationId) return;
 
-            // Generate a unique and stable order key to render once
-            const key = `${attacker.id}-${defId}`;
-            if (renderedArrows.has(key)) return;
-            renderedArrows.add(key);
-            
             // Attacker visual centroid
             const ax = offsetX + attacker.visualCentroid.x * TILE_SIZE;
             const ay = offsetY + attacker.visualCentroid.y * TILE_SIZE;
@@ -3554,33 +3625,16 @@ function renderTacticalPlans(ctx, offsetX, offsetY) {
             // Check neighbor status
             const neighbor = isNeighbor(attacker, defender);
             const canNavalInvade = (attacker.tech >= 3 && attacker.ships >= 20 && attacker.isCoastal() && defender.isCoastal());
+            // 陸上戦線は国ごとに一度だけ。海上戦線は攻撃方向ごとに判定する。
+            const key = neighbor
+                ? [attacker.id, defId].sort((a, b) => a - b).join('-')
+                : `${attacker.id}-${defId}`;
+            if (renderedArrows.has(key)) return;
+            renderedArrows.add(key);
             
             if (neighbor) {
-                // Find closest city of defender
-                let targetCity = defender.cities[0];
-                let minDist = Infinity;
-                
-                defender.cities.forEach(c => {
-                    const cx = c.tileIdx % width;
-                    const cy = Math.floor(c.tileIdx / width);
-                    const dist = (cx - attacker.visualCentroid.x)**2 + (cy - attacker.visualCentroid.y)**2;
-                    if (dist < minDist) {
-                        minDist = dist;
-                        targetCity = c;
-                    }
-                });
-                
-                let tx, ty;
-                if (targetCity) {
-                    tx = offsetX + (targetCity.tileIdx % width) * TILE_SIZE + TILE_SIZE / 2;
-                    ty = offsetY + Math.floor(targetCity.tileIdx / width) * TILE_SIZE + TILE_SIZE / 2;
-                } else {
-                    tx = offsetX + defender.visualCentroid.x * TILE_SIZE;
-                    ty = offsetY + defender.visualCentroid.y * TILE_SIZE;
-                }
-                
-                // 矢印の代わりに、この戦線の攻撃側／防御側の配備兵力を表示する。
-                drawFrontlineForceLabel(ctx, (ax + tx) / 2, (ay + ty) / 2, attacker, defender, false);
+                // 国境の両側に、各国の攻撃用兵力を数字だけで表示する。
+                drawLandFrontlineForceNumbers(ctx, attacker, defender, offsetX, offsetY);
             } else if (canNavalInvade) {
                 // 上陸戦線の表示位置を、攻撃側と防御側の最寄りの沿岸都市から決める。
                 let startCity = attacker.cities[0];
