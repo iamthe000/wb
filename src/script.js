@@ -3410,7 +3410,7 @@ function drawFrontlineForceNumber(ctx, x, y, force, color) {
     ctx.restore();
 }
 
-function getBorderPair(attacker, defender) {
+function getBorderPairs(attacker, defender) {
     const borderPairs = [];
     const defenderTiles = new Set(defender.tiles);
 
@@ -3427,45 +3427,80 @@ function getBorderPair(attacker, defender) {
         });
     });
 
-    if (borderPairs.length === 0) return null;
+    return borderPairs;
+}
 
-    const centerX = (attacker.visualCentroid.x + defender.visualCentroid.x) / 2;
-    const centerY = (attacker.visualCentroid.y + defender.visualCentroid.y) / 2;
-    return borderPairs.reduce((closest, pair) => {
-        const px = ((pair.attacker % width) + (pair.defender % width)) / 2;
-        const py = (Math.floor(pair.attacker / width) + Math.floor(pair.defender / width)) / 2;
-        const distance = (px - centerX) ** 2 + (py - centerY) ** 2;
-        return !closest || distance < closest.distance ? { ...pair, distance } : closest;
-    }, null);
+// 同じ2国の国境でも、第三国や海で分断された区間は別の戦線として扱う。
+// 国境タイルのペアを4近傍で連結し、接触している区間ごとにまとめる。
+function getFrontlineSegments(attacker, defender) {
+    const borderPairs = getBorderPairs(attacker, defender);
+    if (borderPairs.length === 0) return [];
+
+    const segments = [];
+    const visited = new Set();
+    const isAdjacent = (a, b) => {
+        const ax = a % width;
+        const ay = Math.floor(a / width);
+        const bx = b % width;
+        const by = Math.floor(b / width);
+        return Math.abs(ax - bx) + Math.abs(ay - by) <= 1;
+    };
+
+    borderPairs.forEach((_, startIndex) => {
+        if (visited.has(startIndex)) return;
+        const queue = [startIndex];
+        const component = [];
+        visited.add(startIndex);
+
+        while (queue.length > 0) {
+            const currentIndex = queue.shift();
+            const current = borderPairs[currentIndex];
+            component.push(current);
+            borderPairs.forEach((candidate, candidateIndex) => {
+                if (visited.has(candidateIndex)) return;
+                if (isAdjacent(current.attacker, candidate.attacker)
+                    || isAdjacent(current.defender, candidate.defender)) {
+                    visited.add(candidateIndex);
+                    queue.push(candidateIndex);
+                }
+            });
+        }
+        segments.push(component);
+    });
+
+    return segments;
 }
 
 function drawLandFrontlineForceNumbers(ctx, attacker, defender, offsetX, offsetY) {
-    const borderPair = getBorderPair(attacker, defender);
-    if (!borderPair) return;
+    const segments = getFrontlineSegments(attacker, defender);
+    segments.forEach(segment => {
+        const attackerTiles = [...new Set(segment.map(pair => pair.attacker))];
+        const defenderTiles = [...new Set(segment.map(pair => pair.defender))];
+        const borderX = offsetX + segment.reduce((sum, pair) =>
+            sum + (pair.attacker % width + pair.defender % width + 1) * TILE_SIZE / 2, 0) / segment.length;
+        const borderY = offsetY + segment.reduce((sum, pair) =>
+            sum + (Math.floor(pair.attacker / width) + Math.floor(pair.defender / width) + 1) * TILE_SIZE / 2, 0) / segment.length;
 
-    const borderX = offsetX + ((borderPair.attacker % width) + (borderPair.defender % width) + 1) * TILE_SIZE / 2;
-    const borderY = offsetY + (Math.floor(borderPair.attacker / width) + Math.floor(borderPair.defender / width) + 1) * TILE_SIZE / 2;
-    const dx = defender.visualCentroid.x - attacker.visualCentroid.x;
-    const dy = defender.visualCentroid.y - attacker.visualCentroid.y;
-    const length = Math.hypot(dx, dy) || 1;
-    const separation = TILE_SIZE * 0.7;
-    const normalX = dx / length * separation;
-    const normalY = dy / length * separation;
+        const attackerCenter = attackerTiles.reduce((sum, tile) => ({
+            x: sum.x + tile % width,
+            y: sum.y + Math.floor(tile / width)
+        }), { x: 0, y: 0 });
+        const defenderCenter = defenderTiles.reduce((sum, tile) => ({
+            x: sum.x + tile % width,
+            y: sum.y + Math.floor(tile / width)
+        }), { x: 0, y: 0 });
+        const dx = defenderCenter.x / defenderTiles.length - attackerCenter.x / attackerTiles.length;
+        const dy = defenderCenter.y / defenderTiles.length - attackerCenter.y / attackerTiles.length;
+        const length = Math.hypot(dx, dy) || 1;
+        const separation = TILE_SIZE * 0.7;
+        const normalX = dx / length * separation;
+        const normalY = dy / length * separation;
 
-    drawFrontlineForceNumber(
-        ctx,
-        borderX - normalX,
-        borderY - normalY,
-        getFrontlineDeployedSoldiers(attacker, defender.id),
-        attacker.color
-    );
-    drawFrontlineForceNumber(
-        ctx,
-        borderX + normalX,
-        borderY + normalY,
-        getFrontlineDeployedSoldiers(defender, attacker.id),
-        defender.color
-    );
+        drawFrontlineForceNumber(ctx, borderX - normalX, borderY - normalY,
+            getFrontlineDeployedSoldiers(attacker, defender.id, false, attackerTiles), attacker.color);
+        drawFrontlineForceNumber(ctx, borderX + normalX, borderY + normalY,
+            getFrontlineDeployedSoldiers(defender, attacker.id, false, defenderTiles), defender.color);
+    });
 }
 
 function drawTacticalArrow(ctx, x1, y1, x2, y2, color, label, isAmphibious) {
@@ -3540,10 +3575,10 @@ function drawReinforcementLine(ctx, x1, y1, x2, y2, color) {
 // 前線に配備されている兵力を、国全体の兵力から概算する。
 // 軍事密度グリッドがある場合はその分布を優先し、初期化直後など密度が
 // まだない場合は前線タイルの割合を使う。
-function getFrontlineDeployedSoldiers(nation, enemyId, isNaval = false) {
+function getFrontlineDeployedSoldiers(nation, enemyId, isNaval = false, frontlineTileIndices = null) {
     if (!nation || nation.soldiers <= 0) return 0;
 
-    const frontlineTiles = nation.tiles.filter(tileIdx => {
+    const frontlineTiles = (frontlineTileIndices || nation.tiles).filter(tileIdx => {
         const x = tileIdx % width;
         const y = Math.floor(tileIdx / width);
         return [[0, 1], [0, -1], [1, 0], [-1, 0]].some(([dx, dy]) => {
@@ -3625,7 +3660,7 @@ function renderTacticalPlans(ctx, offsetX, offsetY) {
             // Check neighbor status
             const neighbor = isNeighbor(attacker, defender);
             const canNavalInvade = (attacker.tech >= 3 && attacker.ships >= 20 && attacker.isCoastal() && defender.isCoastal());
-            // 陸上戦線は国ごとに一度だけ。海上戦線は攻撃方向ごとに判定する。
+            // 陸上戦線は接続している国境区間ごとに描画する。海上戦線は攻撃方向ごとに判定する。
             const key = neighbor
                 ? [attacker.id, defId].sort((a, b) => a - b).join('-')
                 : `${attacker.id}-${defId}`;
