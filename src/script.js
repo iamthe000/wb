@@ -5540,25 +5540,21 @@ function simulateTick() {
 
                     const enemy = nations.find(e => e.id === eId);
                     if (enemy && !enemy.isDead) {
-                        const nPow = n.getMilitaryPower();
-                        const ePow = enemy.getMilitaryPower();
-                        const ratio = nPow > ePow ? nPow / ePow : ePow / nPow;
-                        const isNStronger = nPow > ePow;
-                        const strong = isNStronger ? n : enemy;
-                        const weak = isNStronger ? enemy : n;
+                        const { ratio, stronger: strong, weaker: weak } = getPeacePowerRatio(n, enemy);
 
                         if (ratio > 1.5) {
-                            // 一方が有利な場合
+                            // 一方が有利な場合。優勢が大きいほど要求を強め、
+                            // 圧倒的な差では白紙講和を候補にしない。
                             const rand = Math.random();
-                            if (rand < 0.6) {
-                                // 有利な条件で講和
+                            if (ratio >= 5) {
+                                concludePeace(strong, weak,
+                                    weak.stability < 45 || weak.cities.length <= 2 ? 'PUPPET' : 'ANNEX_BORDER');
+                            } else if (ratio >= 3) {
+                                concludePeace(strong, weak, rand < 0.65 ? 'ANNEX_BORDER' : 'PARTIAL_PEACE');
+                            } else if (rand < 0.7) {
                                 concludePeace(strong, weak, 'PARTIAL_PEACE');
-                            } else if (rand < 0.8) {
-                                // 痛み分け
-                                concludePeace(strong, weak, 'WHITE_PEACE');
                             } else {
-                                // 交渉決裂 (継戦)
-                                log(`交渉決裂: ${strong.name}は${weak.name}への要求を譲らず、戦争は継続されます。`, "log-war");
+                                concludePeace(strong, weak, 'ANNEX_BORDER');
                             }
                         } else {
                             // 膠着状態
@@ -6260,62 +6256,22 @@ function simulateTick() {
             }
 
             if (Math.random() < peaceChance) {
-                // 終戦形式の決定
-                const nPow = n.getMilitaryPower();
-                const tPow = target.getMilitaryPower();
-                const ratio = nPow / tPow;
+                // 終戦形式は、和平を提案した側ではなく戦争全体の国力差で決める。
+                // これにより弱体化した側の判定順で、圧勝側が白紙講和することを防ぐ。
+                const { ratio } = getPeacePowerRatio(n, target);
 
                 if (activeScenario === 'MEGA_NATIONS') {
                     // 大規模国家モードでは、お互い最後まで殲滅しあう絶滅戦争を少なくし、一部割譲や一部の傀儡化などで終戦しやすくする
-                    const loser = ratio > 1 ? target : n;
-                    const rMax = Math.max(ratio, 1 / ratio);
+                    const loser = getPeacePowerRatio(n, target).weaker;
+                    const rMax = ratio;
                     
-                    if (rMax > 3.0) {
-                        // 傀儡化は政権崩壊を伴う長期の決定的敗北に限定する。
-                        if (warDuration >= 24 && loser.stability < 20 && Math.random() < 0.2 && loser.cities.length >= 2) {
-                            concludePeace(n, target, 'PUPPET');
-                        } else if (Math.random() < 0.55) {
-                            concludePeace(n, target, 'PARTIAL_PEACE');
-                        } else {
-                            concludePeace(n, target, 'ANNEX_BORDER');
-                        }
-                    } else if (rMax > 1.5) {
-                        // やや優勢な場合、一部割譲(PARTIAL_PEACE)か国境割譲(ANNEX_BORDER)
-                        if (Math.random() < 0.6) {
-                            concludePeace(n, target, 'PARTIAL_PEACE');
-                        } else {
-                            concludePeace(n, target, 'ANNEX_BORDER');
-                        }
-                    } else {
-                        // 膠着
-                        if (Math.random() < 0.75) {
-                            concludePeace(n, target, 'WHITE_PEACE');
-                        } else {
-                            concludePeace(n, target, 'PARTIAL_PEACE');
-                        }
-                    }
+                    const type = rMax > 3.0
+                        ? (warDuration >= 24 && loser.stability < 20 && loser.cities.length >= 2
+                            ? 'PUPPET' : (Math.random() < 0.55 ? 'ANNEX_BORDER' : 'PARTIAL_PEACE'))
+                        : choosePeaceTypeByPower(n, target, warDuration, roughTerrainRatio);
+                    concludePeace(n, target, type);
                 } else {
-                    if (ratio > 5 || ratio < 0.2) {
-                        // 一方が圧倒的
-                        const loser = ratio > 5 ? target : n;
-                        if (loser.stability < 40 || loser.cities.length <= 2) {
-                            concludePeace(n, target, 'PUPPET');
-                        } else {
-                            concludePeace(n, target, 'PARTIAL_PEACE');
-                        }
-                    } else if (ratio > 2.5 || ratio < 0.4) {
-                        // 優勢 -> 国境割譲 または 都市割譲
-                        if (Math.random() < 0.6) {
-                            concludePeace(n, target, 'ANNEX_BORDER');
-                        } else {
-                            concludePeace(n, target, 'PARTIAL_PEACE');
-                        }
-                    } else if (roughTerrainRatio > 0.6) {
-                        // 地形による膠着
-                        concludePeace(n, target, 'WHITE_PEACE');
-                    } else {
-                        concludePeace(n, target, 'DEFAULT');
-                    }
+                    concludePeace(n, target, choosePeaceTypeByPower(n, target, warDuration, roughTerrainRatio));
                 }
             }
         }
@@ -6620,6 +6576,47 @@ function getWarDuration(n1, n2) {
         n2.warStartedAt?.[n1.id] ?? year
     );
     return Math.max(0, year - startedAt);
+}
+
+// 講和条件を決めるための相対国力。軍事力だけでなく、戦争を継続する
+// 経済・人口の余力も少し加味する。極端に小さい国の軍事力が 0 に近い
+// 場合でも、Infinity が判定を壊さないように下限を設ける。
+function getPeacePowerScore(nation) {
+    const military = Math.max(1, nation.getMilitaryPower());
+    const economic = Math.max(1, nation.gdp) * 0.08 + Math.max(1, nation.pop) * 0.01;
+    return military + economic;
+}
+
+function getPeacePowerRatio(n1, n2) {
+    const p1 = getPeacePowerScore(n1);
+    const p2 = getPeacePowerScore(n2);
+    return {
+        ratio: Math.max(p1, p2) / Math.max(1, Math.min(p1, p2)),
+        stronger: p1 >= p2 ? n1 : n2,
+        weaker: p1 >= p2 ? n2 : n1
+    };
+}
+
+// 国力差に応じた講和条件。白紙講和は膠着時だけに限定し、圧倒的な
+// 優勢時には、少なくとも国境変更、状況次第では傀儡化まで進む。
+function choosePeaceTypeByPower(n1, n2, warDuration = 0, roughTerrainRatio = 0) {
+    const { ratio, weaker } = getPeacePowerRatio(n1, n2);
+    if (ratio >= 5) {
+        if (weaker.stability < 45 || weaker.cities.length <= 2 || warDuration >= 18) {
+            return 'PUPPET';
+        }
+        return 'ANNEX_BORDER';
+    }
+    if (ratio >= 3) {
+        return Math.random() < 0.65 ? 'ANNEX_BORDER' : 'PARTIAL_PEACE';
+    }
+    if (ratio >= 1.7) {
+        return Math.random() < 0.65 ? 'PARTIAL_PEACE' : 'ANNEX_BORDER';
+    }
+    if (roughTerrainRatio > 0.6 && ratio < 1.35) {
+        return 'WHITE_PEACE';
+    }
+    return Math.random() < 0.75 ? 'WHITE_PEACE' : 'PARTIAL_PEACE';
 }
 
 function getMegaIndependentTerritoryFloor(nation) {
