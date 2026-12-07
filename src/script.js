@@ -5947,14 +5947,24 @@ function simulateTick() {
 
         // 覇権国（秩序維持国）の場合、秩序維持モード
         if (n.id === hegemonId && hegemonStatus === "秩序維持国") {
-            // 他国の戦争に介入して停戦させる (仲介)
+            // 自国または自国の傀儡国が当事国の戦争には介入しない。
+            const hegemonPuppetIds = new Set(
+                nations
+                    .filter(p => p.isPuppet && p.masterId === n.id && !p.isDead)
+                    .map(p => p.id)
+            );
+
+            // 第三国間の戦争にのみ介入して停戦させる (仲介)
             nations.forEach(other => {
-                if (other.id !== n.id && !other.isDead && other.atWarWith.length > 0) {
+                const otherIsProtected = other.id === n.id || hegemonPuppetIds.has(other.id);
+                if (!otherIsProtected && !other.isDead && other.atWarWith.length > 0) {
                     // 自分との戦争は除く
                     const enemies = other.atWarWith.filter(eId => eId !== n.id);
                     enemies.forEach(eId => {
                         const enemy = nations.find(en => en.id === eId);
-                        if (enemy && !enemy.isDead) {
+                        const enemyIsProtected = enemy &&
+                            (enemy.id === n.id || hegemonPuppetIds.has(enemy.id));
+                        if (enemy && !enemy.isDead && !enemyIsProtected) {
                             // 強制的に白紙講和
                             // Log only once per pair (check if they are still at war)
                             if (other.atWarWith.includes(eId)) {
