@@ -2083,6 +2083,17 @@ class Nation {
         this.allies = []; // List of allied nation IDs (legacy, kept for logic)
         this.allianceId = -1;
         this.organizationIds = [];
+        // 外交ドクトリン。体制・軍事力・安定度から初期方針を決め、
+        // 各ターンの対象国選定と開戦判断に利用する。
+        this.aiDoctrine = this.isGrandEmpire
+            ? 'AGGRESSIVE'
+            : (this.sysBroad === '民主主義' || this.sysDetailed === '立憲君主制'
+                ? 'DIPLOMATIC'
+                : (this.sysDetailed?.includes('軍事') || this.sovereign === '軍部'
+                    ? 'AGGRESSIVE'
+                    : 'BALANCED'));
+        this.aiLastActionYear = 0;
+        this.aiWarWeariness = 0;
         
         this.cities = [];
         this.history = [];
@@ -6025,26 +6036,9 @@ function simulateTick() {
             )
             : null;
 
-        // 対象国を選ぶ (本土占領国を優先、それ以外は従来通り)
-        let target;
-        if (homeIslandEnemy) {
-            target = homeIslandEnemy;
-        } else if (Math.random() < 0.2) {
-            let bestRel = -101;
-            let bestTarget = null;
-            nations.forEach(other => {
-                if (other.id !== n.id && !other.isDead) {
-                    const rel = n.relations[other.id] || 0;
-                    if (rel > bestRel) {
-                        bestRel = rel;
-                        bestTarget = other;
-                    }
-                }
-            });
-            target = bestTarget;
-        } else {
-            target = nations[Math.floor(Math.random() * nations.length)];
-        }
+        // 対象国を選ぶ。本土を侵されている場合は防衛を最優先し、
+        // それ以外は国境・脅威・関係・共通の敵を総合評価する。
+        const target = homeIslandEnemy || chooseNationAITarget(n);
         
         if (!target || target.id === n.id || target.isDead) return;
 
@@ -6100,9 +6094,11 @@ function simulateTick() {
             });
 
             // 同盟形成 (高関係かつ未同盟)
-            const relThreshold = commonEnemy ? 70 : 80;
+            const relThreshold = commonEnemy ? 58 : (n.aiDoctrine === 'DIPLOMATIC' ? 68 : 78);
             if (!n.allies.includes(target.id) && n.relations[target.id] > relThreshold && !n.atWarWith.includes(target.id)) {
-                let chance = commonEnemy ? 0.15 : 0.02;
+                let chance = commonEnemy ? 0.22 : (n.aiDoctrine === 'DIPLOMATIC' ? 0.07 : 0.025);
+                // 相手が自国より強い場合は、同盟を安全保障として積極的に求める。
+                if (getNationPowerScore(target) > getNationPowerScore(n) * 1.25) chance += 0.12;
                 if (Math.random() < chance) {
                     formAlliance(n, target);
                 }
@@ -6148,6 +6144,10 @@ function simulateTick() {
         }
 
         n.relations[target.id] = clamp(n.relations[target.id] + change, -100, 100);
+        // 外交評価は完全な一方通行にせず、相手側にも少し伝播させる。
+        // これにより、片方だけが友好／敵視する不自然な関係を減らす。
+        const reciprocal = target.relations[n.id] ?? 0;
+        target.relations[n.id] = clamp(reciprocal * 0.82 + n.relations[target.id] * 0.18, -100, 100);
 
         // 傀儡国と宗主国の関係は常に100に固定/維持
         if ((n.isPuppet && n.masterId === target.id) || (target.isPuppet && target.masterId === n.id)) {
@@ -6208,7 +6208,8 @@ function simulateTick() {
 
         const isHomeIslandDefenseWar = hasHomeIslandEnemy;
         if ((isHomeIslandDefenseWar || n.relations[target.id] < warThreshold)
-            && (isHomeIslandDefenseWar || neighbor || canNavalInvade)) {
+            && (isHomeIslandDefenseWar || neighbor || canNavalInvade)
+            && (isHomeIslandDefenseWar || shouldOpenAnotherWar(n, target))) {
                 if (!n.atWarWith.includes(target.id)) {
                 // 傀儡国は主人に逆らわない
                 if (n.isPuppet && n.masterId === target.id) return;
@@ -6251,7 +6252,8 @@ function simulateTick() {
             ambitionChance *= 0.05;
         }
 
-        if ((neighbor || canNavalInvade) && n.getMilitaryPower() > target.getMilitaryPower() * ambitionThreshold && Math.random() < ambitionChance) {
+        if ((neighbor || canNavalInvade) && shouldOpenAnotherWar(n, target)
+            && n.getMilitaryPower() > target.getMilitaryPower() * ambitionThreshold && Math.random() < ambitionChance) {
             if (!n.atWarWith.includes(target.id)) {
                 // 傀儡国は主人に逆らわない
                 if (n.isPuppet && n.masterId === target.id) return;
@@ -6276,6 +6278,8 @@ function simulateTick() {
         }
         // 和平判定
         else if (n.atWarWith.includes(target.id)) {
+            n.aiWarWeariness = Math.min(100, (n.aiWarWeariness || 0) + 1.5);
+            target.aiWarWeariness = Math.min(100, (target.aiWarWeariness || 0) + 1.5);
             if (isDefensiveNation(n) && n.isolationWarTargets && n.isolationWarTargets[target.id] && !hasForeignTerritoryOnHomeIsland(n, target)) {
                 concludePeace(n, target, 'ISLAND_EXPEL');
                 delete n.isolationWarTargets[target.id];
@@ -6291,6 +6295,8 @@ function simulateTick() {
                 if (n.stability < 45 || target.stability < 45) peaceChance += 0.06;
             }
             if (n.relations[target.id] > -20) peaceChance += 0.02;
+            peaceChance += (n.aiWarWeariness + target.aiWarWeariness) / 1800;
+            if (n.stability < 50 || target.stability < 50) peaceChance += 0.03;
             
             // 地形による和平確率の上昇 (山や川が境界だと膠着しやすい)
             const comp = getBoundaryComposition(n, target);
@@ -6623,6 +6629,89 @@ function getWarDuration(n1, n2) {
         n2.warStartedAt?.[n1.id] ?? year
     );
     return Math.max(0, year - startedAt);
+}
+
+// 国家AI用の戦略評価。ランダムに相手を選ぶのではなく、
+// 「脅威」「国境問題」「戦争の勝ち目」「外交上の価値」をまとめて判断する。
+function getNationPowerScore(nation) {
+    if (!nation || nation.isDead) return 0;
+    return Math.max(1, nation.getMilitaryPower() * 2 + nation.gdp * 0.12 + nation.pop * 0.01 + nation.tiles.length * 8);
+}
+
+function getSharedEnemy(n1, n2) {
+    return n1.atWarWith.some(enemyId => n2.atWarWith.includes(enemyId));
+}
+
+function chooseNationAITarget(nation) {
+    const candidates = nations.filter(other => {
+        if (!other || other.isDead || other.id === nation.id) return false;
+        if (nation.isPuppet && nation.masterId === other.id) return false;
+        if (other.isPuppet && other.masterId === nation.id) return false;
+        return true;
+    });
+    if (candidates.length === 0) return null;
+
+    // 交戦中の相手は、和平判断・戦争継続判断のため最優先で処理する。
+    const currentEnemy = candidates
+        .filter(other => nation.atWarWith.includes(other.id))
+        .sort((a, b) => getNationPowerScore(b) - getNationPowerScore(a))[0];
+    if (currentEnemy) return currentEnemy;
+
+    const myPower = getNationPowerScore(nation);
+    const doctrine = nation.aiDoctrine || 'BALANCED';
+    let best = null;
+    let bestScore = -Infinity;
+
+    candidates.forEach(other => {
+        const relation = nation.relations[other.id] ?? 0;
+        const border = isNeighbor(nation, other);
+        const navalReach = nation.tech >= 3 && nation.ships >= 20 && nation.isCoastal() && other.isCoastal();
+        const sharedEnemy = getSharedEnemy(nation, other);
+        const relativeThreat = getNationPowerScore(other) / myPower;
+        let score = 0;
+
+        // 外交相手としての価値。友好国・共通の敵を持つ国は高く評価する。
+        score += relation * 0.42;
+        if (sharedEnemy) score += 30;
+        if (border) score += 12;
+        if (navalReach) score += 4;
+        if (other.allianceId !== -1 && other.allianceId === nation.allianceId) score -= 100;
+
+        // 開戦候補としての価値。低い関係、隣接、経済的な獲得価値を加点。
+        score += Math.max(0, -relation) * (doctrine === 'AGGRESSIVE' ? 0.95 : 0.62);
+        score += Math.min(24, other.gdp / Math.max(100, nation.gdp) * 12);
+        score += relativeThreat > 1 ? Math.min(28, (relativeThreat - 1) * 25) : 0;
+
+        if (nation.isolationismManual || isDefensiveNation(nation)) {
+            // 防衛国家は国境侵犯と本土防衛を最優先する。
+            score = border ? score + 32 : score - 28;
+            if (other.tiles.some(tile => getHomeIslandTiles(nation).has(tile))) score += 160;
+        }
+        if (doctrine === 'DIPLOMATIC') score += relation > 55 ? 28 : -Math.max(0, -relation) * 0.3;
+        if (doctrine === 'AGGRESSIVE') score += border ? 18 : 0;
+        if (nation.sysBroad === '民主主義' && other.sysBroad === '民主主義') score -= 20;
+        if (nation.stability < 40) score -= 35;
+
+        // 同点付近だけ揺らし、毎ターン同じ順序に固定されるのを防ぐ。
+        score += Math.random() * 5;
+        if (score > bestScore) {
+            bestScore = score;
+            best = other;
+        }
+    });
+    return best;
+}
+
+function shouldOpenAnotherWar(nation, target) {
+    if (!nation || !target || nation.atWarWith.length === 0) return true;
+    if (isDefensiveNation(nation)) return false;
+    const ownPower = getNationPowerScore(nation);
+    const enemyPower = nation.atWarWith.reduce((sum, id) => {
+        const enemy = nations.find(other => other.id === id);
+        return sum + getNationPowerScore(enemy);
+    }, 0);
+    // 二正面作戦は、国力差が十分にあるか、相手が小国のときだけ許可する。
+    return ownPower > enemyPower * 1.35 && ownPower > getNationPowerScore(target) * 1.6 && nation.stability > 55;
 }
 
 // 戦争中の実績を相手国ごとに蓄積し、合同講和会議の戦後処理に使う。
@@ -7030,6 +7119,9 @@ function concludePeace(n1, n2, type) {
     if (n2.warStartedAt) delete n2.warStartedAt[n1.id];
     if (n1.warContribution) delete n1.warContribution[n2.id];
     if (n2.warContribution) delete n2.warContribution[n1.id];
+    // 終戦後は厭戦感情を徐々に解消する。別の戦争が残っている場合は一部だけ回復。
+    n1.aiWarWeariness = Math.max(0, (n1.aiWarWeariness || 0) - 25);
+    n2.aiWarWeariness = Math.max(0, (n2.aiWarWeariness || 0) - 25);
 
     if (type === 'ISLAND_EXPEL') {
         const startTile = winner.cities.length > 0 ? winner.cities[0].tileIdx : winner.tiles[0];
