@@ -112,10 +112,28 @@ const POLICY_TREE_THEMES = [
         { title: '交易圏の形成', desc: '友好国との貿易を優先し、経済圏を作る。', tags: ['diplomatic', 'trade'], effects: { gdp: 45, stability: 3, relations: 12 }, next: '繁栄する交易圏' },
         { title: '勢力圏の宣言', desc: '周辺国に保護を求め、影響力を拡張する。', tags: ['aggressive'], effects: { gdp: 20, soldiers: 0.04, relations: -10 }, next: '緊張した勢力圏' },
         { title: '武装中立', desc: '他国の争いから距離を置き、自国防衛を固める。', tags: ['defensive'], effects: { stability: 7, soldiers: 0.05, relations: 3 }, next: '孤立した安定' }
+      ] },
+    { id: 'innovation', name: '技術革新計画', icon: '🔬', tags: ['industry'], bias: n => n.tech >= 2 || n.industry >= 25,
+      options: [
+        { title: '研究開発への集中投資', desc: '大学・研究所を整備し、長期的な生産性を高める。', tags: ['industry', 'social'], effects: { industry: 8, gdp: 40, governance: 2 }, next: '知識集約型経済' },
+        { title: '国産技術の標準化', desc: '国内企業の規格をそろえ、調達と量産の効率を上げる。', tags: ['industry', 'authoritarian'], effects: { industry: 12, gdp: 25, stability: 1 }, next: '国産標準の確立' },
+        { title: '技術交流の自由化', desc: '国境を越えた知識交流を促し、技術導入を加速する。', tags: ['democratic', 'trade'], effects: { industry: 5, gdp: 60, foreignInfluence: 5 }, next: '開かれた技術圏' }
+      ] },
+    { id: 'governance', name: '統治基盤改革', icon: '⚖️', tags: ['society'], bias: n => n.governance < 75 || n.stability < 65,
+      options: [
+        { title: '行政のデジタル化', desc: '行政手続きを効率化し、政策の実行力を高める。', tags: ['industry', 'democratic'], effects: { governance: 10, gdp: 30 }, next: '効率的な行政' },
+        { title: '地方分権の制度化', desc: '地域の判断力を高め、中央への負担を分散する。', tags: ['democratic'], effects: { governance: 8, stability: 6, gdp: 10 }, next: '分権型国家' },
+        { title: '危機管理機構の整備', desc: '非常時の指揮系統を整理し、国家の安定性を守る。', tags: ['authoritarian', 'defensive'], effects: { governance: 6, stability: 8, soldiers: 0.03 }, next: '強靭な統治機構' }
+      ] },
+    { id: 'insourcing', name: '内製化改善', icon: '🛠️',
+      options: [
+        { title: '基幹部品の国産化', desc: '重要部材の国内生産を増やし、外部依存を減らす。', tags: ['insourcing', 'industry'], effects: { industry: 10, gdp: 25, stability: 2 }, next: '自立した供給網' },
+        { title: '人材育成の内製化', desc: '教育・訓練を強化し、国内で技術と技能を継承する。', tags: ['insourcing', 'social'], effects: { industry: 6, gdp: 35, governance: 5, stability: 3 }, next: '持続的な技能基盤' },
+        { title: '生産工程の標準化', desc: '品質管理と工程改善を繰り返し、国内生産の効率を高める。', tags: ['insourcing', 'industry', 'authoritarian'], effects: { industry: 8, gdp: 45, governance: 3 }, next: '改善される内製体制' }
       ] }
 ];
 
-function policyCompatibility(n, option) {
+function policyCompatibility(n, option, stable = false) {
     let score = 0;
     if (option.tags.includes('democratic') && n.sysBroad === '民主主義') score += 5;
     if (option.tags.includes('authoritarian') && n.sysBroad !== '民主主義') score += 4;
@@ -124,13 +142,24 @@ function policyCompatibility(n, option) {
     if (option.tags.includes('diplomatic') && n.aiDoctrine === 'DIPLOMATIC') score += 4;
     if (option.tags.includes('defensive') && (n.isIsolationist || n.aiDoctrine === 'BALANCED')) score += 3;
     if (n.stability < 40 && option.tags.includes('defensive')) score += 3;
-    return score + Math.random() * 3;
+    if (option.tags.includes('insourcing')) {
+        if (n.industry < 60 && option.effects?.industry) score += option.effects.industry * 0.25;
+        if (n.governance < 60 && option.effects?.governance) score += option.effects.governance * 0.35;
+        if (n.stability < 60 && option.effects?.stability) score += option.effects.stability * 0.35;
+    }
+    return score + (stable ? 0 : Math.random() * 3);
 }
 
 function generatePolicyTree(n) {
     const candidates = POLICY_TREE_THEMES.filter(theme => !theme.bias || theme.bias(n));
     const pool = candidates.length >= 3 ? candidates : POLICY_TREE_THEMES;
-    const themes = [...pool].sort(() => Math.random() - 0.5).slice(0, 3);
+    // 一度に3段階で終わらず、通常政策を5段階進めた後、内製化改善へ接続する。
+    const insourcingTheme = POLICY_TREE_THEMES.find(theme => theme.id === 'insourcing');
+    const preferredThemes = [...pool].filter(theme => theme.id !== 'insourcing');
+    const fallbackThemes = POLICY_TREE_THEMES.filter(theme => theme.id !== 'insourcing' && !preferredThemes.includes(theme));
+    const regularThemes = [...preferredThemes, ...fallbackThemes]
+        .sort(() => Math.random() - 0.5).slice(0, 5);
+    const themes = [...regularThemes, insourcingTheme];
     const nodes = [{ id: 'root', title: '国家の進路を定める', desc: '情勢と国家特性をもとに、次の政策を選択する。', theme: 'root', choices: [], completed: true }];
     themes.forEach((theme, phase) => {
         const choices = theme.options.map((option, index) => ({
@@ -141,8 +170,18 @@ function generatePolicyTree(n) {
         nodes[phase === 0 ? 0 : nodes.length - 1].choices = choices;
         if (phase < themes.length - 1) nodes.push({ id: `p${phase}`, title: `${theme.name}の次段階`, desc: '前段階の結果を受け、次の歴史的選択を待っている。', theme: theme.name, choices: [], completed: false });
     });
+    const repeatNodeId = 'insourcing_repeat';
+    nodes.push({
+        id: repeatNodeId, title: '内製化改善サイクル', desc: '現在の状況に最適な改善策を選び、サイクルを繰り返す。',
+        theme: insourcingTheme.name, repeat: true,
+        choices: insourcingTheme.options.map((option, index) => ({
+            id: `insourcing_repeat_${index}`, title: option.title, desc: option.desc, next: option.next,
+            effects: option.effects, tags: option.tags, theme: insourcingTheme.name, icon: insourcingTheme.icon
+        }))
+    });
     return {
-        version: 1, seed: Math.floor(Math.random() * 1e9), themes: themes.map(t => t.id), nodes,
+        version: 2, seed: Math.floor(Math.random() * 1e9), themes: themes.map(t => t.id), nodes,
+        repeatNodeId,
         currentNodeId: 'root', completed: [], activeTitle: '初期方針', nextDecisionYear: year + 8 + Math.floor(Math.random() * 8),
         branchHistory: []
     };
@@ -164,14 +203,14 @@ function simulatePolicyTrees() {
         if (n.isDead || !n.policyTree || year < n.policyTree.nextDecisionYear) return;
         const current = n.policyTree.nodes.find(node => node.id === n.policyTree.currentNodeId);
         if (!current || !current.choices || current.choices.length === 0) { n.policyTree.nextDecisionYear = year + 20; return; }
-        const scored = current.choices.map(choice => ({ choice, score: policyCompatibility(n, choice) })).sort((a, b) => b.score - a.score);
+        const scored = current.choices.map(choice => ({ choice, score: policyCompatibility(n, choice, current.repeat) })).sort((a, b) => b.score - a.score);
         const choice = scored[0].choice;
         applyPolicyEffects(n, choice.effects || {});
-        n.policyTree.completed.push(choice.id);
+        if (!current.repeat) n.policyTree.completed.push(choice.id);
         n.policyTree.branchHistory.push({ year, title: choice.title, theme: choice.theme });
         n.policyTree.activeTitle = choice.next;
         const next = n.policyTree.nodes.find(node => node.id === `p${n.policyTree.completed.length - 1}`);
-        n.policyTree.currentNodeId = next ? next.id : choice.id;
+        n.policyTree.currentNodeId = next ? next.id : (n.policyTree.repeatNodeId || choice.id);
         n.policyTree.nextDecisionYear = year + 8 + Math.floor(Math.random() * 10);
         n.addHistory(`政策ツリー: ${choice.title}`);
         if (n.id === selectedNationId) log(`${n.name}: 政策「${choice.title}」を採択しました。`, 'log-peace');
@@ -252,6 +291,7 @@ let currentScenario = 'BLITZKRIEG';
 let activeScenario = 'BLITZKRIEG'; // Scenario used for generation (latched)
 let grid = []; // 0:Water, 1:Land, 2:Mountain, 3:River, 4:Major River
 let elevationGrid = []; // 0.0 - 1.0
+let climateGrid = []; // 0:海洋, 1:熱帯, 2:乾燥, 3:温帯, 4:寒帯, 5:極地, 6:高山
 let militaryGrid = []; // 0.0 - 1.0 (Troop density)
 let ownerGrid = []; // ID of the nation owning this tile (-1 for none)
 let nations = [];
@@ -291,6 +331,16 @@ let isIslandDefenseEnabled = true;
 let isIsolationismEnabled = true;
 let isFixedProperNamesEnabled = false;
 let fixedProperNamePool = [];
+
+const CLIMATE_INFO = [
+    { name: '海洋', color: '#173b59' },
+    { name: '熱帯', color: '#24a148' },
+    { name: '乾燥帯', color: '#d7a84b' },
+    { name: '温帯', color: '#75b85a' },
+    { name: '寒帯', color: '#5e9bc2' },
+    { name: '極地', color: '#e8f3f7' },
+    { name: '高山', color: '#9b8f86' }
+];
 
 function isIsolationistNation(nation) {
     return isIsolationismEnabled && !!nation && nation.isIsolationist === true;
@@ -501,6 +551,7 @@ function initGrid(size) {
     height = size;
     grid = new Array(width * height).fill(0);
     elevationGrid = new Array(width * height).fill(0);
+    climateGrid = new Array(width * height).fill(0);
     militaryGrid = new Array(width * height).fill(0);
     ownerGrid = new Array(width * height).fill(-1);
     continentMap = new Array(width * height).fill(-1);
@@ -808,6 +859,9 @@ function setupInput() {
             mapMode = 'terrain';
             e.target.innerText = '地図モード: 地形';
         } else if (mapMode === 'terrain') {
+            mapMode = 'climate';
+            e.target.innerText = '地図モード: 気候';
+        } else if (mapMode === 'climate') {
             mapMode = 'military';
             e.target.innerText = '地図モード: 軍事';
         } else if (mapMode === 'military') {
@@ -1733,9 +1787,18 @@ function handleHover(e) {
                 hoverInfo.style.display = 'block';
                 hoverInfo.style.left = (clientX + 10) + 'px';
                 hoverInfo.style.top = (clientY + 10) + 'px';
-                hoverInfo.innerHTML = `<b>${n.name}</b><br>人口: ${formatNum(n.pop)}`;
+                hoverInfo.innerHTML = `<b>${n.name}</b><br>人口: ${formatNum(n.pop)}<br>気候: ${climate.name}`;
                 return;
             }
+        }
+        if (mapMode === 'climate' && climate) {
+            const clientX = e.clientX !== undefined ? e.clientX : (e.touches && e.touches[0] ? e.touches[0].clientX : 0);
+            const clientY = e.clientY !== undefined ? e.clientY : (e.touches && e.touches[0] ? e.touches[0].clientY : 0);
+            hoverInfo.style.display = 'block';
+            hoverInfo.style.left = (clientX + 10) + 'px';
+            hoverInfo.style.top = (clientY + 10) + 'px';
+            hoverInfo.innerHTML = `<b>${climate.name}</b><br>標高: ${Math.round((elevationGrid[idx] || 0) * 100)}%`;
+            return;
         }
     }
     hoverInfo.style.display = 'none';
@@ -1808,7 +1871,7 @@ function generateWorld() {
     isDemocracyAwakened = (activeScenario === 'TOTALLER_KRIEG' || activeScenario === 'GRACEFUL_US' || activeScenario === 'MEGA_NATIONS');
     isSocialismSprouted = (activeScenario === 'TOTALLER_KRIEG' || activeScenario === 'GRACEFUL_US' || activeScenario === 'MEGA_NATIONS');
 
-    // 1. 地形補正 (山と川)
+    // 1. 地形・気候生成 (山と川を含む)
     generateTerrainFeatures();
 
     // 2. 国家生成
@@ -1854,7 +1917,10 @@ function generateTerrainFeatures() {
     for(let i=0; i<width*height; i++) if(distMap[i] > maxDist) maxDist = distMap[i];
     if(maxDist === 0) maxDist = 1;
 
-    const noiseScale = 0.05; // Adjust for map size
+    // 低周波の大地形に、中周波の起伏と尾根ノイズを重ねる。
+    // これにより、単純な円錐状の島ではなく、盆地・高原・連続した山脈が生まれる。
+    const noiseScale = 0.035;
+    const detailScale = 0.095;
     const seedX = Math.random() * 1000;
     const seedY = Math.random() * 1000;
 
@@ -1864,16 +1930,13 @@ function generateTerrainFeatures() {
             if (grid[idx] === 0) {
                 elevationGrid[idx] = 0;
             } else {
-                // Base elevation from distance (conical islands)
-                let base = distMap[idx] / maxDist;
-                
-                // Add noise
-                let nVal = fbm(x * noiseScale + seedX, y * noiseScale + seedY, 3);
-                // Normalize noise roughly to 0-1
-                nVal = (nVal + 1) / 2;
-                
-                // Mix: 60% distance, 40% noise
-                elevationGrid[idx] = base * 0.6 + nVal * 0.4;
+                const base = Math.pow(distMap[idx] / maxDist, 0.72);
+                const broad = fbm(x * noiseScale + seedX, y * noiseScale + seedY, 4);
+                const detail = fbm(x * detailScale + seedX * 1.7, y * detailScale + seedY * 1.7, 3);
+                const ridgeNoise = noise2D(x * 0.022 + seedX * 0.3, y * 0.022 + seedY * 0.3);
+                const ridge = 1 - Math.abs(ridgeNoise * 2 - 1);
+                const regional = 0.78 + 0.22 * noise2D(x * 0.012 + seedX, y * 0.012 + seedY);
+                elevationGrid[idx] = clamp((base * 0.34 + broad * 0.30 + detail * 0.16 + ridge * 0.20) * regional, 0, 1);
             }
         }
     }
@@ -1884,8 +1947,8 @@ function generateTerrainFeatures() {
     for(let i=0; i<width*height; i++) if(grid[i] !== 0) landIndices.push(i);
     landIndices.sort((a,b) => elevationGrid[b] - elevationGrid[a]);
     
-    // Top 10% -> Mountain
-    const mountainCount = Math.floor(landIndices.length * 0.1);
+    // 上位8%を山岳にする。標高ノイズが連続しているため、孤立した点ではなく山脈になりやすい。
+    const mountainCount = Math.floor(landIndices.length * 0.08);
     for(let i=0; i<mountainCount; i++) {
         grid[landIndices[i]] = 2; // Mountain
     }
@@ -1961,10 +2024,45 @@ function generateTerrainFeatures() {
     for (let i = 0; i < width * height; i++) {
         if (grid[i] === 0 || grid[i] === 2) continue; // Skip water and mountains (mountains can have rivers start, but usually stay mountains)
         
-        if (flowMap[i] > 200) {
+        if (flowMap[i] > Math.max(90, landIndices.length * 0.004)) {
             grid[i] = 4; // Major River
-        } else if (flowMap[i] > 20) {
+        } else if (flowMap[i] > Math.max(12, landIndices.length * 0.0008)) {
             grid[i] = 3; // River
+        }
+    }
+
+    generateClimateMap();
+}
+
+function generateClimateMap() {
+    climateGrid = new Array(width * height).fill(0);
+    const moistureSeedX = Math.random() * 1000;
+    const moistureSeedY = Math.random() * 1000;
+    for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+            const idx = y * width + x;
+            if (grid[idx] === 0) continue;
+
+            const latitude = Math.abs((y / Math.max(1, height - 1)) * 2 - 1);
+            const temperature = clamp(1 - latitude - (elevationGrid[idx] || 0) * 0.42, 0, 1);
+            let coast = 0;
+            for (let dy = -2; dy <= 2; dy++) {
+                for (let dx = -2; dx <= 2; dx++) {
+                    const nx = x + dx, ny = y + dy;
+                    if (nx >= 0 && nx < width && ny >= 0 && ny < height && grid[ny * width + nx] === 0) {
+                        coast = Math.max(coast, 1 - (Math.abs(dx) + Math.abs(dy)) / 5);
+                    }
+                }
+            }
+            const moistureNoise = fbm(x * 0.045 + moistureSeedX, y * 0.045 + moistureSeedY, 4);
+            const moisture = clamp(moistureNoise * 0.58 + coast * 0.28 + (grid[idx] >= 3 ? 0.18 : 0), 0, 1);
+
+            if (grid[idx] === 2 || (elevationGrid[idx] || 0) > 0.86) climateGrid[idx] = 6;
+            else if (temperature < 0.16) climateGrid[idx] = 5;
+            else if (temperature < 0.35) climateGrid[idx] = 4;
+            else if (temperature > 0.68 && moisture < 0.30) climateGrid[idx] = 2;
+            else if (temperature > 0.62) climateGrid[idx] = 1;
+            else climateGrid[idx] = 3;
         }
     }
 }
@@ -3878,6 +3976,9 @@ function renderMap() {
             if (type === 2) color = COLORS.MOUNTAIN;
             if (type === 3) color = COLORS.RIVER;
             if (type === 4) color = COLORS.MAJOR_RIVER;
+            if (mapMode === 'climate') {
+                color = (CLIMATE_INFO[climateGrid[i]] || CLIMATE_INFO[0]).color;
+            }
 
             // 描画ロジックの分離
             if (mapMode === 'military' && !isDrawing) {
@@ -3983,6 +4084,9 @@ function renderMap() {
                     ctx.fillStyle = fillColor;
                     ctx.fillRect(offsetX + x*TILE_SIZE, offsetY + y*TILE_SIZE, TILE_SIZE, TILE_SIZE);
                 }
+            } else if (mapMode === 'climate') {
+                ctx.fillStyle = color;
+                ctx.fillRect(offsetX + x*TILE_SIZE, offsetY + y*TILE_SIZE, TILE_SIZE, TILE_SIZE);
             } else {
                 // 地形モード (または領土なし): 地形の色を表示
                 ctx.fillStyle = color;
@@ -8845,10 +8949,10 @@ function drawStar(cx, cy, spikes, outerRadius, innerRadius, color) {
 
 function saveGame() {
     const saveData = {
-        version: 1,
+        version: 2,
         width, height,
         currentScenario, activeScenario,
-        grid, elevationGrid, militaryGrid, ownerGrid,
+        grid, elevationGrid, climateGrid, militaryGrid, ownerGrid,
         nations, nationIdCounter,
         alliances, allianceIdCounter,
         organizations, orgIdCounter,
@@ -8932,9 +9036,12 @@ function loadGame(file) {
             grid = data.grid;
             elevationGrid = isArrayOfLength(data.elevationGrid, width * height)
                 ? data.elevationGrid : new Array(width * height).fill(0);
+            const hasClimateGrid = isArrayOfLength(data.climateGrid, width * height);
+            climateGrid = hasClimateGrid ? data.climateGrid : new Array(width * height).fill(0);
             militaryGrid = isArrayOfLength(data.militaryGrid, width * height)
                 ? data.militaryGrid : new Array(width * height).fill(0);
             ownerGrid = data.ownerGrid;
+            if (!hasClimateGrid) generateClimateMap();
             nations = loadedNations;
             nationIdCounter = Number.isInteger(data.nationIdCounter) ? data.nationIdCounter : 0;
             alliances = Array.isArray(data.alliances) ? data.alliances : [];
