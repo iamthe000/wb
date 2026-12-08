@@ -2060,6 +2060,8 @@ class Nation {
         this.warStartedAt = {};
         // 孤立主義国が各国との防衛戦で勝利した回数。
         this.defensiveWins = {};
+        // 戦争相手ごとの戦争貢献度。合同講和会議の戦後処理に使う。
+        this.warContribution = {};
         this.isolationWarTargets = {};
         // 大規模国家モードで独立を保つための、初期領土を基準にした規模。
         this.megaCoreTiles = 0;
@@ -6623,6 +6625,17 @@ function getWarDuration(n1, n2) {
     return Math.max(0, year - startedAt);
 }
 
+// 戦争中の実績を相手国ごとに蓄積し、合同講和会議の戦後処理に使う。
+function recordWarContribution(nation, enemy, amount) {
+    if (!nation || !enemy || !Number.isFinite(amount) || amount <= 0) return;
+    nation.warContribution = nation.warContribution || {};
+    nation.warContribution[enemy.id] = (nation.warContribution[enemy.id] || 0) + amount;
+}
+
+function getWarContribution(nation, enemy) {
+    return Math.max(0, Number(nation?.warContribution?.[enemy?.id]) || 0);
+}
+
 // 講和条件を決めるための相対国力。軍事力だけでなく、戦争を継続する
 // 経済・人口の余力も少し加味する。極端に小さい国の軍事力が 0 に近い
 // 場合でも、Infinity が判定を壊さないように下限を設ける。
@@ -6906,8 +6919,12 @@ function declareWar(n1, n2, isIntervention = false, force = false) {
     if(!n2.atWarWith.includes(n1.id)) n2.atWarWith.push(n1.id);
     n1.warStartedAt ??= {};
     n2.warStartedAt ??= {};
+    n1.warContribution ??= {};
+    n2.warContribution ??= {};
     n1.warStartedAt[n2.id] = year;
     n2.warStartedAt[n1.id] = year;
+    n1.warContribution[n2.id] = 0;
+    n2.warContribution[n1.id] = 0;
     worldTension = Math.min(100, worldTension + 5);
     log(`戦争: ${n1.name}が${n2.name}に宣戦布告しました！（緊張度: ${worldTension.toFixed(1)}%）`, "log-war");
     n1.addHistory(`宣戦布告: 対${n2.name}`);
@@ -7011,6 +7028,8 @@ function concludePeace(n1, n2, type) {
     n2.atWarWith = n2.atWarWith.filter(id => id !== n1.id);
     if (n1.warStartedAt) delete n1.warStartedAt[n2.id];
     if (n2.warStartedAt) delete n2.warStartedAt[n1.id];
+    if (n1.warContribution) delete n1.warContribution[n2.id];
+    if (n2.warContribution) delete n2.warContribution[n1.id];
 
     if (type === 'ISLAND_EXPEL') {
         const startTile = winner.cities.length > 0 ? winner.cities[0].tileIdx : winner.tiles[0];
@@ -7479,6 +7498,16 @@ function resolveSinglePeaceConference(initialWinner, defeated, type) {
     );
     if (!coalition.includes(initialWinner) || coalition.length < 1) return false;
 
+    // 戦闘記録がない旧セーブデータにも最低限の発言力を残しつつ、実績差を反映する。
+    const contributionScores = new Map(
+        coalition.map(n => [n.id, Math.max(1, getWarContribution(n, defeated))])
+    );
+    const maxContribution = Math.max(...contributionScores.values());
+    const contributionWeights = new Map(coalition.map(n => [
+        n.id,
+        0.7 + 1.3 * (contributionScores.get(n.id) / maxContribution)
+    ]));
+
     // 白紙講和・限定講和は、領土処理をせず会議による一括停戦だけを行う。
     if (type !== 'PUPPET') {
         coalition.forEach(n => {
@@ -7488,6 +7517,10 @@ function resolveSinglePeaceConference(initialWinner, defeated, type) {
         defeated.atWarWith = defeated.atWarWith.filter(id => !coalition.some(n => n.id === id));
         if (defeated.warStartedAt) coalition.forEach(n => delete defeated.warStartedAt[n.id]);
         defeated.addHistory(`合同講和会議: ${coalition.map(n => n.name).join('、')}と停戦`);
+        coalition.forEach(n => {
+            if (n.warContribution) delete n.warContribution[defeated.id];
+        });
+        if (defeated.warContribution) coalition.forEach(n => delete defeated.warContribution[n.id]);
         return true;
     }
 
@@ -7573,7 +7606,8 @@ function resolveSinglePeaceConference(initialWinner, defeated, type) {
             if (!targetSet.has(next)) continue;
             const terrain = grid[next];
             const step = terrain === 2 ? 5 : (terrain === 4 ? 4 : (terrain === 3 ? 3 : 1));
-            const nextCost = current.cost + step;
+            const weight = contributionWeights.get(current.owner) || 1;
+            const nextCost = current.cost + step / weight;
             if (!costByTile.has(next) || nextCost < costByTile.get(next)) {
                 costByTile.set(next, nextCost);
                 ownerByTile.set(next, current.owner);
@@ -7612,8 +7646,11 @@ function resolveSinglePeaceConference(initialWinner, defeated, type) {
     });
     defeated.cities = remainingCities;
 
-    const master = coalition.reduce((best, n) =>
-        n.getMilitaryPower() > best.getMilitaryPower() ? n : best, initialWinner);
+    const master = coalition.reduce((best, n) => {
+        const bestScore = contributionScores.get(best.id) * Math.max(1, best.getMilitaryPower());
+        const currentScore = contributionScores.get(n.id) * Math.max(1, n.getMilitaryPower());
+        return currentScore > bestScore ? n : best;
+    }, initialWinner);
     if (canKeepRump) {
         defeated.isPuppet = true;
         defeated.masterId = master.id;
@@ -7637,10 +7674,18 @@ function resolveSinglePeaceConference(initialWinner, defeated, type) {
     defeated.updateCentroid();
     mapDirty = true;
 
+    const totalContribution = [...contributionScores.values()].reduce((sum, score) => sum + score, 0);
+    const contributionSummary = coalition
+        .map(n => `${n.name} ${((contributionScores.get(n.id) / totalContribution) * 100).toFixed(0)}%`)
+        .join('、');
     const result = canKeepRump ? `分割傀儡化（${coalition.length}カ国）` : `分割併合・国家消滅（${coalition.length}カ国）`;
-    log(`講和会議: ${coalition.map(n => n.name).join('、')}が${defeated.name}の戦後処理を合同決定。${result}。`, 'log-war');
+    log(`講和会議: ${coalition.map(n => n.name).join('、')}が${defeated.name}の戦後処理を合同決定。${result}。戦争貢献度: ${contributionSummary}。`, 'log-war');
     coalition.forEach(n => n.addHistory(`合同講和会議: ${defeated.name}の戦後処理に参加`));
     defeated.addHistory(canKeepRump ? '合同講和会議: 分割され傀儡国となる' : '合同講和会議: 国家消滅・分割併合');
+    coalition.forEach(n => {
+        if (n.warContribution) delete n.warContribution[defeated.id];
+    });
+    if (defeated.warContribution) coalition.forEach(n => delete defeated.warContribution[n.id]);
     return true;
 }
 
@@ -8161,16 +8206,20 @@ function battle(attacker, defender) {
     // 攻撃側が圧倒的に強い場合
     if (atkPow > defPow * 1.5) {
         // 圧倒的勝利: 3タイル奪う
+        recordWarContribution(attacker, defender, 3);
         stealTerritory(attacker, defender);
         stealTerritory(attacker, defender);
         stealTerritory(attacker, defender);
         defender.soldiers = Math.max(0, Math.floor(defender.soldiers * 0.9));
     } else if (atkPow > defPow * 1.1) {
+        recordWarContribution(attacker, defender, 2);
         stealTerritory(attacker, defender);
         // 敗者は兵を失う
         defender.soldiers = Math.max(0, Math.floor(defender.soldiers * 0.95));
     } else {
         // 攻撃失敗、兵を失う
+        recordWarContribution(defender, attacker, 2);
+        recordWarContribution(attacker, defender, 0.5);
         attacker.soldiers = Math.max(0, Math.floor(attacker.soldiers * 0.98));
         recordDefensiveVictory(defender, attacker);
     }
@@ -8180,6 +8229,7 @@ function recordDefensiveVictory(defender, attacker) {
     if (!isDefensiveNation(defender) || !defender.atWarWith.includes(attacker.id)) return;
     defender.defensiveWins = defender.defensiveWins || {};
     defender.defensiveWins[attacker.id] = (defender.defensiveWins[attacker.id] || 0) + 1;
+    recordWarContribution(defender, attacker, 1);
     const wins = defender.defensiveWins[attacker.id];
     if (wins >= 3) {
         log(`${defender.name}は${attacker.name}の侵攻を${wins}度退け、白紙講和を提案しました。`, "log-peace");
@@ -8198,10 +8248,12 @@ function navalLanding(attacker, defender) {
 
     if (atkNaval > defNaval) {
         // 上陸成功: 敵の海岸タイルを1つ奪う
+        recordWarContribution(attacker, defender, 2.5);
         stealCoastalTerritory(attacker, defender);
         attacker.ships = Math.max(0, Math.floor(attacker.ships * 0.95)); // 消耗
     } else {
         // 上陸失敗: 海軍力消耗
+        recordWarContribution(defender, attacker, 1.5);
         attacker.ships = Math.max(0, Math.floor(attacker.ships * 0.8));
         recordDefensiveVictory(defender, attacker);
     }
@@ -8722,6 +8774,7 @@ function loadGame(file) {
                 n.isolationismManual = n.isolationismManual === true;
                 n.warStartedAt = n.warStartedAt || {};
                 n.defensiveWins = n.defensiveWins || {};
+                n.warContribution = n.warContribution || {};
                 n.isolationWarTargets = n.isolationWarTargets || {};
                 n.cities = n.cities.filter(c => c && typeof c === 'object');
                 n.cities.forEach(c => Object.setPrototypeOf(c, City.prototype));
