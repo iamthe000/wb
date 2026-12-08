@@ -87,6 +87,11 @@
         <strong>大国協調:</strong> 国際緊張が極端に高まると、主要大国による協調体制が成立する場合があります。加盟国間の戦争を抑止し、必要に応じて第三国間の戦争へ仲介を行います。
     </p>
 
+    <h3>国家別政策ツリー</h3>
+    <p>
+        各国は政治体制、経済思想、軍事方針、安定度などから異なる政策ツリーを自動生成します。一定年ごとに候補を評価して一つの政策を選び、GDP・工業力・安定度・軍事力・外交関係などへ効果を反映します。国家詳細の「政策ツリーを表示」から、採択済みの方針と次の分岐候補を確認できます。
+    </p>
+
     <h3>シナリオ</h3>
     <ul>
         <li><strong>電撃戦:</strong> 標準的な群雄割拠シナリオ。</li>
@@ -226,6 +231,8 @@
             <div class="stat-row"><span>戦車数:</span> <span id="n-tanks"></span></div>
             <div class="stat-row"><span>海軍力:</span> <span id="n-ships"></span></div>
             <div class="stat-row"><span>軍の質:</span> <span id="n-qual"></span></div>
+            <button id="btn-policy-tree" style="margin-top:12px;">🌿 政策ツリーを表示</button>
+            <div id="policy-tree-panel" style="display:none; margin-top:10px;"></div>
             <button id="btn-history" style="margin-top:12px;">国家系譜を見る</button>
             <button id="btn-relations" style="margin-top:8px;">🌍 国際関係</button>
             <button id="btn-command-attack" style="margin-top:8px; background:linear-gradient(135deg, #7f1d1d, #b91c1c); border-color:#f87171;">⚔️ この国に他国を攻めさせる</button>

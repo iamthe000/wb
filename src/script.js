@@ -86,6 +86,98 @@ const POLITICAL_SYSTEMS = {
     }
 };
 
+// 国家ごとに生成される、整合性付きの政策ツリー。
+// 完全なランダム列ではなく「国家特性に合うテーマ」→「前提を満たす分岐」→「効果」の順で作る。
+const POLICY_TREE_THEMES = [
+    { id: 'industry', name: '産業化計画', icon: '🏭', tags: ['industry'], bias: n => n.tech >= 2 || n.industry < 35,
+      options: [
+        { title: '国家主導の重工業化', desc: '政府が工場と軍需産業へ集中投資する。', tags: ['authoritarian', 'industry'], effects: { industry: 10, gdp: 35, stability: -3, soldiers: 0.05 }, next: '軍需国家への道' },
+        { title: '外国資本の導入', desc: '貿易と投資を解禁し、海外技術を取り込む。', tags: ['democratic', 'trade'], effects: { industry: 7, gdp: 55, stability: 2, foreignInfluence: 8 }, next: '開放経済の定着' },
+        { title: '協同組合型の工業化', desc: '労働者と地方自治体に生産設備を分配する。', tags: ['social'], effects: { industry: 5, gdp: 25, stability: 5, governance: 4 }, next: '社会的分配の拡大' }
+      ] },
+    { id: 'military', name: '安全保障方針', icon: '⚔️', tags: ['military'], bias: n => n.soldiers > n.pop * 0.12 || n.aiDoctrine === 'AGGRESSIVE',
+      options: [
+        { title: '国境要塞線の建設', desc: '防衛を優先し、軍を国境へ展開する。', tags: ['defensive'], effects: { soldiers: 0.08, stability: 4, gdp: -15 }, next: '要塞国家の成立' },
+        { title: '機動軍 doctrine', desc: '少数精鋭の軍で周辺の勢力均衡を崩す。', tags: ['aggressive'], effects: { soldiers: 0.12, stability: -4, gdp: 10, relations: -6 }, next: '勢力圏の拡大' },
+        { title: '集団安全保障条約', desc: '周辺国と条約を結び、単独戦争を避ける。', tags: ['diplomatic'], effects: { stability: 6, governance: 3, relations: 10 }, next: '地域秩序の形成' }
+      ] },
+    { id: 'society', name: '社会統合政策', icon: '🏛️', tags: ['society'], bias: n => n.stability < 70 || n.unrest > 10,
+      options: [
+        { title: '国民統合運動', desc: '教育と徴兵を通じて共通の国民意識を育てる。', tags: ['authoritarian'], effects: { stability: 8, governance: 5, unrest: -8 }, next: '統合された国民国家' },
+        { title: '自治権の拡大', desc: '地方と少数派へ権限を移譲し、反発を抑える。', tags: ['democratic'], effects: { stability: 5, governance: 8, unrest: -12, gdp: -8 }, next: '連邦的妥協' },
+        { title: '福祉国家構想', desc: '生活保障を整備し、体制への支持を買い戻す。', tags: ['social'], effects: { stability: 10, gdp: -20, pop: 180, governance: 3 }, next: '再分配の制度化' }
+      ] },
+    { id: 'diplomacy', name: '対外戦略', icon: '🌐', tags: ['diplomacy'], bias: n => Object.keys(n.relations || {}).length > 0,
+      options: [
+        { title: '交易圏の形成', desc: '友好国との貿易を優先し、経済圏を作る。', tags: ['diplomatic', 'trade'], effects: { gdp: 45, stability: 3, relations: 12 }, next: '繁栄する交易圏' },
+        { title: '勢力圏の宣言', desc: '周辺国に保護を求め、影響力を拡張する。', tags: ['aggressive'], effects: { gdp: 20, soldiers: 0.04, relations: -10 }, next: '緊張した勢力圏' },
+        { title: '武装中立', desc: '他国の争いから距離を置き、自国防衛を固める。', tags: ['defensive'], effects: { stability: 7, soldiers: 0.05, relations: 3 }, next: '孤立した安定' }
+      ] }
+];
+
+function policyCompatibility(n, option) {
+    let score = 0;
+    if (option.tags.includes('democratic') && n.sysBroad === '民主主義') score += 5;
+    if (option.tags.includes('authoritarian') && n.sysBroad !== '民主主義') score += 4;
+    if (option.tags.includes('social') && (n.isSocialist?.() || n.ecoIdeology?.includes('計画') || n.ecoIdeology?.includes('協同'))) score += 5;
+    if (option.tags.includes('aggressive') && n.aiDoctrine === 'AGGRESSIVE') score += 5;
+    if (option.tags.includes('diplomatic') && n.aiDoctrine === 'DIPLOMATIC') score += 4;
+    if (option.tags.includes('defensive') && (n.isIsolationist || n.aiDoctrine === 'BALANCED')) score += 3;
+    if (n.stability < 40 && option.tags.includes('defensive')) score += 3;
+    return score + Math.random() * 3;
+}
+
+function generatePolicyTree(n) {
+    const candidates = POLICY_TREE_THEMES.filter(theme => !theme.bias || theme.bias(n));
+    const pool = candidates.length >= 3 ? candidates : POLICY_TREE_THEMES;
+    const themes = [...pool].sort(() => Math.random() - 0.5).slice(0, 3);
+    const nodes = [{ id: 'root', title: '国家の進路を定める', desc: '情勢と国家特性をもとに、次の政策を選択する。', theme: 'root', choices: [], completed: true }];
+    themes.forEach((theme, phase) => {
+        const choices = theme.options.map((option, index) => ({
+            id: `p${phase}_${index}`, title: option.title, desc: option.desc, next: option.next,
+            effects: option.effects, tags: option.tags, theme: theme.name, icon: theme.icon,
+            requires: phase === 0 ? [] : [`p${phase - 1}`]
+        }));
+        nodes[phase === 0 ? 0 : nodes.length - 1].choices = choices;
+        if (phase < themes.length - 1) nodes.push({ id: `p${phase}`, title: `${theme.name}の次段階`, desc: '前段階の結果を受け、次の歴史的選択を待っている。', theme: theme.name, choices: [], completed: false });
+    });
+    return {
+        version: 1, seed: Math.floor(Math.random() * 1e9), themes: themes.map(t => t.id), nodes,
+        currentNodeId: 'root', completed: [], activeTitle: '初期方針', nextDecisionYear: year + 8 + Math.floor(Math.random() * 8),
+        branchHistory: []
+    };
+}
+
+function applyPolicyEffects(n, effects) {
+    if (effects.gdp) n.gdp = Math.max(1, n.gdp + effects.gdp);
+    if (effects.industry) n.industry = Math.max(0, n.industry + effects.industry);
+    if (effects.stability) n.stability = clamp(n.stability + effects.stability, 0, 100);
+    if (effects.governance) n.governance = clamp(n.governance + effects.governance, 0, 100);
+    if (effects.unrest) n.unrest = Math.max(0, n.unrest + effects.unrest);
+    if (effects.pop) n.pop = Math.max(1, n.pop + effects.pop);
+    if (effects.soldiers) n.soldiers = Math.max(0, Math.floor(n.soldiers * (1 + effects.soldiers)));
+    if (effects.relations) Object.keys(n.relations || {}).forEach(id => { n.relations[id] = clamp((n.relations[id] || 0) + effects.relations, -100, 100); });
+}
+
+function simulatePolicyTrees() {
+    nations.forEach(n => {
+        if (n.isDead || !n.policyTree || year < n.policyTree.nextDecisionYear) return;
+        const current = n.policyTree.nodes.find(node => node.id === n.policyTree.currentNodeId);
+        if (!current || !current.choices || current.choices.length === 0) { n.policyTree.nextDecisionYear = year + 20; return; }
+        const scored = current.choices.map(choice => ({ choice, score: policyCompatibility(n, choice) })).sort((a, b) => b.score - a.score);
+        const choice = scored[0].choice;
+        applyPolicyEffects(n, choice.effects || {});
+        n.policyTree.completed.push(choice.id);
+        n.policyTree.branchHistory.push({ year, title: choice.title, theme: choice.theme });
+        n.policyTree.activeTitle = choice.next;
+        const next = n.policyTree.nodes.find(node => node.id === `p${n.policyTree.completed.length - 1}`);
+        n.policyTree.currentNodeId = next ? next.id : choice.id;
+        n.policyTree.nextDecisionYear = year + 8 + Math.floor(Math.random() * 10);
+        n.addHistory(`政策ツリー: ${choice.title}`);
+        if (n.id === selectedNationId) log(`${n.name}: 政策「${choice.title}」を採択しました。`, 'log-peace');
+    });
+}
+
 function generatePoliticalSystem(currentTech) {
     // 1. Broad Framework (Weight by Tech)
     let broad;
@@ -810,6 +902,17 @@ function setupInput() {
         });
         
         document.getElementById('history-modal').style.display = 'block';
+    });
+
+    document.getElementById('btn-policy-tree').addEventListener('click', (e) => {
+        const panel = document.getElementById('policy-tree-panel');
+        const opening = panel.style.display === 'none';
+        panel.style.display = opening ? 'block' : 'none';
+        e.currentTarget.innerText = opening ? '🌿 政策ツリーを隠す' : '🌿 政策ツリーを表示';
+        if (opening && selectedNationId !== -1) {
+            const nation = nations.find(nat => nat.id === selectedNationId);
+            if (nation) renderPolicyTree(nation);
+        }
     });
 
     document.getElementById('btn-relations').addEventListener('click', () => {
@@ -2115,6 +2218,9 @@ class Nation {
         } else {
             this.tiles = [];
         }
+
+        // 国家の政治・経済・外交特性を反映した、国家固有の政策ツリーを生成。
+        this.policyTree = generatePolicyTree(this);
     }
 
     addHistory(event) {
@@ -5316,6 +5422,9 @@ function simulateDomesticPolitics(n) {
 }
 
 function simulateTick() {
+    // 各国の政策ツリーを年次シミュレーションに接続する。
+    simulatePolicyTrees();
+
     if (worldTension >= 70) {
         hasExperiencedHighWorldTension = true;
     }
@@ -8519,6 +8628,7 @@ function updateNationPanel() {
     document.getElementById('n-tanks').innerText = n.tanks;
     document.getElementById('n-ships').innerText = n.ships;
     document.getElementById('n-qual').innerText = n.soldierQuality.toFixed(2);
+    renderPolicyTree(n);
 
     // Domestic Politics Display
     let politicsDiv = document.getElementById('us-politics-section');
@@ -8664,6 +8774,26 @@ function updateNationPanel() {
             });
         }
     }
+}
+
+function renderPolicyTree(n) {
+    const panel = document.getElementById('policy-tree-panel');
+    if (!panel || !n.policyTree) return;
+    const history = n.policyTree.branchHistory || [];
+    const completed = new Set(n.policyTree.completed || []);
+    const current = n.policyTree.nodes.find(node => node.id === n.policyTree.currentNodeId);
+    let html = `<div style="font-size:0.8em;color:var(--text-secondary);margin-bottom:8px;">現在: <strong style="color:#fff;">${n.policyTree.activeTitle}</strong><br>次の判断: 第${n.policyTree.nextDecisionYear}年</div>`;
+    if (history.length) {
+        html += history.map(item => `<div style="padding:5px 7px;margin:4px 0;background:rgba(57,255,20,0.08);border-left:3px solid #39ff14;font-size:0.78em;">✓ Y${item.year} ${item.title}</div>`).join('');
+    }
+    if (current && current.choices) {
+        html += `<div style="margin-top:8px;font-size:0.8em;color:#00f0ff;">次の分岐候補</div>`;
+        html += current.choices.map(choice => {
+            const selected = completed.has(choice.id);
+            return `<div style="padding:6px 7px;margin:4px 0;border:1px solid ${selected ? '#39ff14' : 'rgba(255,255,255,0.1)'};border-radius:4px;opacity:${selected ? 0.65 : 1};"><div style="font-size:0.82em;font-weight:bold;">${choice.icon || '◇'} ${choice.title}</div><div style="font-size:0.72em;color:var(--text-secondary);">${choice.desc}</div></div>`;
+        }).join('');
+    }
+    panel.innerHTML = html;
 }
 
 function log(msg, className) {
@@ -8870,6 +9000,9 @@ function loadGame(file) {
                 n.isolationWarTargets = n.isolationWarTargets || {};
                 n.cities = n.cities.filter(c => c && typeof c === 'object');
                 n.cities.forEach(c => Object.setPrototypeOf(c, City.prototype));
+                if (!n.policyTree || !Array.isArray(n.policyTree.nodes)) {
+                    n.policyTree = generatePolicyTree(n);
+                }
             });
             alliances.forEach(a => {
                 Object.setPrototypeOf(a, Alliance.prototype);
