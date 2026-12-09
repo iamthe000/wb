@@ -1779,24 +1779,26 @@ function handleHover(e) {
     if (x >= 0 && x < width && y >= 0 && y < height) {
         const idx = y * width + x;
         const owner = ownerGrid[idx];
+        const climate = CLIMATE_INFO[climateGrid[idx]] || CLIMATE_INFO[0];
+        const wrapperRect = document.getElementById('canvas-wrapper').getBoundingClientRect();
+        const clientX = e.clientX !== undefined ? e.clientX : (e.touches && e.touches[0] ? e.touches[0].clientX : 0);
+        const clientY = e.clientY !== undefined ? e.clientY : (e.touches && e.touches[0] ? e.touches[0].clientY : 0);
+        const tooltipX = clientX - wrapperRect.left + 10;
+        const tooltipY = clientY - wrapperRect.top + 10;
         if (owner !== -1) {
             const n = nations.find(nat => nat.id === owner);
             if(n) {
-                const clientX = e.clientX !== undefined ? e.clientX : (e.touches && e.touches[0] ? e.touches[0].clientX : 0);
-                const clientY = e.clientY !== undefined ? e.clientY : (e.touches && e.touches[0] ? e.touches[0].clientY : 0);
                 hoverInfo.style.display = 'block';
-                hoverInfo.style.left = (clientX + 10) + 'px';
-                hoverInfo.style.top = (clientY + 10) + 'px';
+                hoverInfo.style.left = tooltipX + 'px';
+                hoverInfo.style.top = tooltipY + 'px';
                 hoverInfo.innerHTML = `<b>${n.name}</b><br>人口: ${formatNum(n.pop)}<br>気候: ${climate.name}`;
                 return;
             }
         }
         if (mapMode === 'climate' && climate) {
-            const clientX = e.clientX !== undefined ? e.clientX : (e.touches && e.touches[0] ? e.touches[0].clientX : 0);
-            const clientY = e.clientY !== undefined ? e.clientY : (e.touches && e.touches[0] ? e.touches[0].clientY : 0);
             hoverInfo.style.display = 'block';
-            hoverInfo.style.left = (clientX + 10) + 'px';
-            hoverInfo.style.top = (clientY + 10) + 'px';
+            hoverInfo.style.left = tooltipX + 'px';
+            hoverInfo.style.top = tooltipY + 'px';
             hoverInfo.innerHTML = `<b>${climate.name}</b><br>標高: ${Math.round((elevationGrid[idx] || 0) * 100)}%`;
             return;
         }
