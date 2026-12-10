@@ -4212,8 +4212,11 @@ function renderMap() {
                 }
             });
         });
+    }
 
-        // 国名の描画 (HOI4スタイル)
+    // 国名の描画 (HOI4スタイル)
+    // 軽量モードでも国名だけは表示する。国境・都市・戦術情報は省略して描画負荷を抑える。
+    if (!isDrawing && (mapMode === 'political' || mapMode === 'alliance')) {
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
 
@@ -8973,12 +8976,14 @@ function drawStar(cx, cy, spikes, outerRadius, innerRadius, color) {
 }
 
 function saveGame() {
+    // 国家系譜はセーブ容量を大きくするため、ゲーム内では保持するが永続化しない。
+    const nationsForSave = nations.map(({ history, ...nation }) => nation);
     const saveData = {
         version: 2,
         width, height,
         currentScenario, activeScenario,
         grid, elevationGrid, climateGrid, militaryGrid, ownerGrid,
-        nations, nationIdCounter,
+        nations: nationsForSave, nationIdCounter,
         alliances, allianceIdCounter,
         organizations, orgIdCounter,
         year, worldTension,
@@ -9121,6 +9126,8 @@ function loadGame(file) {
                 Object.setPrototypeOf(n, Nation.prototype);
                 n.tiles = Array.isArray(n.tiles) ? n.tiles : [];
                 n.cities = Array.isArray(n.cities) ? n.cities : [];
+                // 系譜を含まない新形式のセーブとの互換性を保つ。
+                n.history = Array.isArray(n.history) ? n.history : [];
                 n.relations = n.relations && typeof n.relations === 'object' ? n.relations : {};
                 n.atWarWith = Array.isArray(n.atWarWith) ? n.atWarWith : [];
                 n.allies = Array.isArray(n.allies) ? n.allies : [];
