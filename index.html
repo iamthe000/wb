@@ -116,6 +116,13 @@
                 <input type="range" id="simSpeed" min="1" max="10" value="5">
                 <button id="btn-pause" style="width: auto; padding: 5px 12px; margin-top: 0; margin-left: 5px;">停止/再開</button>
             </div>
+            <div class="ui-group render-mode-group">
+                <label class="ui-label" for="renderMode">表示:</label>
+                <select id="renderMode" title="描画負荷を切り替えます">
+                    <option value="standard">標準</option>
+                    <option value="lightweight">軽量</option>
+                </select>
+            </div>
         </div>
         <div id="canvas-wrapper">
             <canvas id="gameCanvas"></canvas>

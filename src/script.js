@@ -305,6 +305,8 @@ let mapScale = 1.0;
 let isPaused = true;
 let simSpeed = 5;
 let frameCounter = 0;
+let renderMode = 'standard';
+let lightweightFrameCounter = 0;
 let worldTension = 0;
 let year = 1;
 let animationFrame;
@@ -876,6 +878,20 @@ function setupInput() {
     document.getElementById('simSpeed').addEventListener('input', (e) => {
         simSpeed = parseInt(e.target.value);
     });
+
+    const renderModeSelect = document.getElementById('renderMode');
+    if (renderModeSelect) {
+        const savedRenderMode = localStorage.getItem('terl-render-mode');
+        if (savedRenderMode === 'lightweight' || savedRenderMode === 'standard') {
+            renderMode = savedRenderMode;
+        }
+        renderModeSelect.value = renderMode;
+        renderModeSelect.addEventListener('change', (e) => {
+            renderMode = e.target.value === 'lightweight' ? 'lightweight' : 'standard';
+            lightweightFrameCounter = 0;
+            localStorage.setItem('terl-render-mode', renderMode);
+        });
+    }
 
     function syncEditButtons() {
         const fillBtn = document.getElementById('btn-fill');
@@ -3356,6 +3372,12 @@ function updateGame() {
 }
 
 function loop() {
+    // 軽量モードは描画を30FPS相当に抑え、シミュレーションの進行は止めない。
+    if (renderMode === 'lightweight' && (++lightweightFrameCounter % 2 !== 0)) {
+        animationFrame = requestAnimationFrame(loop);
+        return;
+    }
+
     const dpr = window.devicePixelRatio || 1;
     ctx.fillStyle = "#222";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -3933,6 +3955,7 @@ function renderTacticalPlans(ctx, offsetX, offsetY) {
 }
 
 function renderMap() {
+    const isLightweight = renderMode === 'lightweight';
     const logicalWidth = canvas.clientWidth;
     const logicalHeight = canvas.clientHeight;
     // 画面全体に収まるようにスケール調整（0.95倍のマージンを持たせる）
@@ -4117,7 +4140,7 @@ function renderMap() {
     }
     
     // 国境線の描画 (HOI4スタイル)
-    if (!isDrawing && (mapMode === 'political' || mapMode === 'alliance')) {
+    if (!isLightweight && !isDrawing && (mapMode === 'political' || mapMode === 'alliance')) {
         ctx.lineWidth = 2;
         
         // Build relation cache for performance
@@ -4164,7 +4187,7 @@ function renderMap() {
     }
 
     // 都市の描画
-    if (!isDrawing && (mapMode === 'political' || mapMode === 'alliance')) {
+    if (!isLightweight && !isDrawing && (mapMode === 'political' || mapMode === 'alliance')) {
         nations.forEach(n => {
             if (n.isDead) return;
             n.cities.forEach((city, idx) => {
@@ -4275,7 +4298,7 @@ function renderMap() {
     }
 
     // 戦術作戦計画と増援ラインの描画 (ズーム時のみ)
-    renderTacticalPlans(ctx, offsetX, offsetY);
+    if (!isLightweight) renderTacticalPlans(ctx, offsetX, offsetY);
 
     // 外枠
     ctx.strokeStyle = "#555";
