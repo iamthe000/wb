@@ -4571,6 +4571,16 @@ function handlePolitics(n) {
             }
             n.aiDoctrine = 'DIPLOMATIC';
             n.stability = Math.min(100, n.stability + 5);
+            showEventModal({
+                title: n.sysBroad === '民主主義' ? "島国の先行共和化" : "島国の先行立憲化",
+                category: "思想の誕生",
+                icon: "🏝️",
+                description: `海に守られた孤立主義の島国 ${oldName} が、大陸の国々に先駆けて${n.sysBroad === '民主主義' ? '共和制' : '立憲君主制'}へ移行しました。王権の肥大化を防ぐ島の地理が、世界に先んじた政治改革を生んだのです。`,
+                details: `発生年: 第${year}年 | ${oldGov} -> ${n.sysDetailed}`,
+                themeColor: "#00f0ff",
+                themeGlow: "rgba(0, 240, 255, 0.4)",
+                themeBg: "rgba(0, 240, 255, 0.12)"
+            });
         }
     }
 
