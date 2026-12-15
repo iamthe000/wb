@@ -4530,6 +4530,50 @@ function handlePolitics(n) {
         n.addHistory(`民主化: ${oldName} -> ${n.name}`);
     }
 
+    // 孤立主義の島国の先行立憲化・共和化
+    // 「民主主義の目覚め」前でも、海に守られて王権が肥大化しにくい
+    // 孤立主義の島国だけは、大陸の国に先駆けて立憲化しうる
+    // (イギリスのマグナ・カルタ、アイスランドのアルシングのような前例)。
+    if (!isDemocracyAwakened
+        && n.sysBroad === '権威主義'
+        && n.sysDetailed !== '立憲君主制'
+        && n.stability > 70
+        && isIsolationistNation(n)
+        && Math.random() < 0.0005
+        && n.isIslandNation()) {
+        // 徹底抗戦モードの枢軸国は対象外
+        if (!(activeScenario === 'TOTALLER_KRIEG' && n.name === '枢軸国')) {
+            const oldName = n.name;
+            const oldGov = n.sysDetailed;
+            const inheritedBaseName = n.baseName;
+
+            if (Math.random() < 0.2) {
+                // 共和化: 王家断絶などを機に、議会が元首を選ぶ体制へ
+                n.sysBroad = '民主主義';
+                n.sysDetailed = '議院内閣制';
+                n.sovereign = '国民';
+                n.regimeNumber++;
+                n.generateParties();
+                n.govType = n.sysDetailed;
+                if (isFixedProperNamesEnabled && inheritedBaseName) n.baseName = inheritedBaseName;
+                n.updateName();
+                log(`${oldName}は大陸の国々に先駆けて共和制へ移行し、${n.name}となりました。`, "log-peace");
+                n.addHistory(`先行共和化: ${oldGov} -> 共和制 (${oldName} -> ${n.name})`);
+            } else {
+                // 立憲化: 君主は残るが、議会と憲法で王権を縛る
+                n.sysDetailed = '立憲君主制';
+                n.sovereign = '君主';
+                n.govType = n.sysDetailed;
+                if (isFixedProperNamesEnabled && inheritedBaseName) n.baseName = inheritedBaseName;
+                n.updateName();
+                log(`${oldName}は大陸の国々に先駆けて立憲君主制へ移行し、${n.name}となりました。`, "log-peace");
+                n.addHistory(`先行立憲化: ${oldGov} -> 立憲君主制 (${oldName} -> ${n.name})`);
+            }
+            n.aiDoctrine = 'DIPLOMATIC';
+            n.stability = Math.min(100, n.stability + 5);
+        }
+    }
+
     // 社会主義への移行
     const socChance = isSocialismDefeated ? 0.00005 : 0.001;
     if (isSocialismSprouted && n.sysDetailed !== '前衛党独裁' && n.tech >= 2 && n.stability < 40 && Math.random() < socChance) {
