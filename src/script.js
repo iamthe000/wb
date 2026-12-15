@@ -303,7 +303,8 @@ let currentBrush = 1; // 1:Land, 0:Water
 let mapMode = 'political'; // political or terrain
 let mapScale = 1.0;
 let isPaused = true;
-let simSpeed = 5;
+let simSpeed = 10;
+let speedAccumulator = 0;
 let frameCounter = 0;
 let renderMode = 'standard';
 let lightweightFrameCounter = 0;
@@ -327,8 +328,8 @@ let internationalVersion = 1;
 let hasShownInternationalModal = false;
 let alliedNationsId = -1;
 let hasShownAlliedNationsModal = false;
-let isSpecialAlliancesEnabled = false;
-let isEventModalEnabled = false;
+let isSpecialAlliancesEnabled = true;
+let isEventModalEnabled = true;
 let isIslandDefenseEnabled = true;
 let isIsolationismEnabled = true;
 let isFixedProperNamesEnabled = false;
@@ -3319,11 +3320,22 @@ gameWorker.onmessage = function(e) {
 function updateGame() {
     if (!isDrawing && !isPaused) {
         frameCounter++;
-        let speedMod = (activeScenario === 'QUIET_SPARKS') ? 5 : 1;
-        if (frameCounter >= (11 - simSpeed) * speedMod) {
-            frameCounter = 0;
+        // 速度スライダー(1-20)は指数スケール: 最小で1年/秒、10で従来の
+        // デフォルト(約10年/秒)、最大で約320年/秒まで広がる
+        let yearsPerSecond = simSpeed <= 10
+            ? Math.pow(10, (simSpeed - 1) / 9)
+            : 10 * Math.pow(2, (simSpeed - 10) / 2);
+        let yearsPerFrame = yearsPerSecond / 60;
+        if (activeScenario === 'QUIET_SPARKS') yearsPerFrame /= 5;
+        speedAccumulator += yearsPerFrame;
+        let advancedYears = 0;
+        while (speedAccumulator >= 1) {
+            speedAccumulator -= 1;
             simulateTick();
             year++;
+            advancedYears++;
+        }
+        if (advancedYears > 0) {
             document.getElementById('info-year').innerText = year;
             document.getElementById('info-tension').innerText = worldTension.toFixed(1) + "%";
             document.getElementById('info-tension').style.color = `rgb(${worldTension*2.55}, ${255 - worldTension*2.55}, 0)`;
@@ -9155,8 +9167,8 @@ function loadGame(file) {
             hasShownInternationalModal = data.hasShownInternationalModal || false;
             alliedNationsId = data.alliedNationsId !== undefined ? data.alliedNationsId : -1;
             hasShownAlliedNationsModal = data.hasShownAlliedNationsModal || false;
-            isSpecialAlliancesEnabled = data.isSpecialAlliancesEnabled !== undefined ? data.isSpecialAlliancesEnabled : false;
-            isEventModalEnabled = data.isEventModalEnabled !== undefined ? data.isEventModalEnabled : false;
+            isSpecialAlliancesEnabled = data.isSpecialAlliancesEnabled !== undefined ? data.isSpecialAlliancesEnabled : true;
+            isEventModalEnabled = data.isEventModalEnabled !== undefined ? data.isEventModalEnabled : true;
             isIslandDefenseEnabled = data.isIslandDefenseEnabled !== undefined ? data.isIslandDefenseEnabled : true;
             isIsolationismEnabled = data.isIsolationismEnabled !== undefined ? data.isIsolationismEnabled : true;
             isFixedProperNamesEnabled = data.isFixedProperNamesEnabled === true;
@@ -9164,7 +9176,7 @@ function loadGame(file) {
                 ? [...new Set(data.fixedProperNamePool.filter(name => typeof name === 'string' && name.length > 0))]
                 : [];
             frameCounter = Number.isFinite(data.frameCounter) ? data.frameCounter : 0;
-            simSpeed = Number.isFinite(data.simSpeed) ? data.simSpeed : 5;
+            simSpeed = Number.isFinite(data.simSpeed) ? Math.min(20, Math.max(1, data.simSpeed)) : 10;
             
             concertDuration = data.concertDuration !== undefined ? data.concertDuration : 0;
             concertMembers = data.concertMembers || [];
