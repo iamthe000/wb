@@ -3320,9 +3320,12 @@ gameWorker.onmessage = function(e) {
 function updateGame() {
     if (!isDrawing && !isPaused) {
         frameCounter++;
-        // 速度スライダー(1-20)は指数スケール: 10で従来のデフォルト(約10年/秒)、
-        // 最小で約0.4年/秒、最大で約320年/秒まで広がる
-        let yearsPerFrame = Math.pow(2, (simSpeed - 10) / 2) / 6;
+        // 速度スライダー(1-20)は指数スケール: 最小で1年/秒、10で従来の
+        // デフォルト(約10年/秒)、最大で約320年/秒まで広がる
+        let yearsPerSecond = simSpeed <= 10
+            ? Math.pow(10, (simSpeed - 1) / 9)
+            : 10 * Math.pow(2, (simSpeed - 10) / 2);
+        let yearsPerFrame = yearsPerSecond / 60;
         if (activeScenario === 'QUIET_SPARKS') yearsPerFrame /= 5;
         speedAccumulator += yearsPerFrame;
         let advancedYears = 0;
