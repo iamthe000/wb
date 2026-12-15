@@ -327,8 +327,8 @@ let internationalVersion = 1;
 let hasShownInternationalModal = false;
 let alliedNationsId = -1;
 let hasShownAlliedNationsModal = false;
-let isSpecialAlliancesEnabled = false;
-let isEventModalEnabled = false;
+let isSpecialAlliancesEnabled = true;
+let isEventModalEnabled = true;
 let isIslandDefenseEnabled = true;
 let isIsolationismEnabled = true;
 let isFixedProperNamesEnabled = false;
@@ -6603,6 +6603,11 @@ function simulateTick() {
                 }
             }
 
+            // 開戦直後の超早期講和を抑える: 戦争期間が短いうちは和平確率を
+            // 大きく割り引き、6年かけて本来の確率に戻す (完全にはゼロにしない)
+            const durationFactor = Math.max(0.05, Math.min(1, warDuration / 6));
+            peaceChance *= durationFactor;
+
             if (Math.random() < peaceChance) {
                 // 終戦形式は、和平を提案した側ではなく戦争全体の国力差で決める。
                 // これにより弱体化した側の判定順で、圧勝側が白紙講和することを防ぐ。
@@ -9155,8 +9160,8 @@ function loadGame(file) {
             hasShownInternationalModal = data.hasShownInternationalModal || false;
             alliedNationsId = data.alliedNationsId !== undefined ? data.alliedNationsId : -1;
             hasShownAlliedNationsModal = data.hasShownAlliedNationsModal || false;
-            isSpecialAlliancesEnabled = data.isSpecialAlliancesEnabled !== undefined ? data.isSpecialAlliancesEnabled : false;
-            isEventModalEnabled = data.isEventModalEnabled !== undefined ? data.isEventModalEnabled : false;
+            isSpecialAlliancesEnabled = data.isSpecialAlliancesEnabled !== undefined ? data.isSpecialAlliancesEnabled : true;
+            isEventModalEnabled = data.isEventModalEnabled !== undefined ? data.isEventModalEnabled : true;
             isIslandDefenseEnabled = data.isIslandDefenseEnabled !== undefined ? data.isIslandDefenseEnabled : true;
             isIsolationismEnabled = data.isIsolationismEnabled !== undefined ? data.isIsolationismEnabled : true;
             isFixedProperNamesEnabled = data.isFixedProperNamesEnabled === true;
