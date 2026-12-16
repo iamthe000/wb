@@ -18,6 +18,48 @@ const RELIGIONS = ['太陽神教', '海霊信仰', '機械崇拝', '自然の秩
 const TECH_LEVELS = ['原始的', '農耕社会', '工業化', '現代的', '未来的'];
 const KANJI_CHARS = ["龍", "鳳", "蒼", "天", "央", "日", "月", "星", "雲", "雷", "風", "火", "水", "土", "木", "金", "銀", "鉄", "皇", "王", "帝", "聖", "神", "魔", "霊", "幻", "夢", "愛", "恋", "哀", "愁", "喜", "楽", "怒", "憎", "善", "悪", "真", "偽", "正", "邪", "明", "暗", "白", "黒", "赤", "青", "黄", "緑", "紫", "紅", "碧", "朱", "玄", "旭", "暁", "曙", "霞", "霧", "嵐", "雪", "氷", "霜", "露", "雨", "空", "海", "洋", "湖", "河", "川", "山", "岳", "峰", "丘", "谷", "峡", "洞", "岩", "石", "砂", "泥", "土", "田", "畑", "森", "林", "樹", "草", "花", "葉", "根", "実", "種", "芽", "翼", "羽", "毛", "皮", "肉", "骨", "血", "心", "眼", "耳", "口", "手", "足", "身", "力", "知", "智", "信", "義", "礼", "仁", "徳", "道", "法", "理", "気", "術", "芸", "文", "武", "戦", "争", "兵", "軍", "国", "邦", "都", "京", "市", "町", "村", "里", "家", "宮", "殿", "城", "塞", "塔", "門", "橋", "道", "路", "港", "津", "浦", "浜", "岸", "島"];
 
+// セーブデータやユーザー編集由来の文字列を innerHTML に入れる前に必ず通す。
+// 国家名などは .terl ファイル経由で任意の文字列になり得るため、
+// 表示側でエスケープしないと保存型XSSになる。
+function escapeHtml(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+// 色は style 属性や canvas に入るため、ゲーム内で生成される形式
+// (#rgb / #rrggbb / #rrggbbaa / rgb() / rgba() / hsl() / hsla()) のみ許可する。
+// それ以外 (url(...) や "} </style> 等の注入文字列) はデフォルト色に落とす。
+function safeColor(value, fallback = '#888888') {
+    if (typeof value !== 'string') return fallback;
+    const color = value.trim();
+    if (/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(color)) return color;
+    if (/^hsla?\(\s*\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?%\s*,\s*\d+(?:\.\d+)?%(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)$/.test(color)) return color;
+    if (/^rgba?\(\s*\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)$/.test(color)) return color;
+    return fallback;
+}
+
+function toFiniteNumber(value, fallback) {
+    return Number.isFinite(value) ? value : fallback;
+}
+
+function toSafeString(value, fallback, maxLength = 200) {
+    return typeof value === 'string' && value.length > 0
+        ? value.slice(0, maxLength)
+        : fallback;
+}
+
+// 履歴が際限なく増えてメモリ/セーブ容量を圧迫しないよう上限を設ける。
+const HISTORY_LIMIT = 200;
+const SUPPORT_HISTORY_LIMIT = 100;
+function pushCappedHistory(history, entry, limit = HISTORY_LIMIT) {
+    history.push(entry);
+    if (history.length > limit) history.splice(0, history.length - limit);
+}
+
 function getNationSuffix(n) {
     if (n.isPuppet) {
         let masterName = "";
@@ -207,7 +249,7 @@ function simulatePolicyTrees() {
         const choice = scored[0].choice;
         applyPolicyEffects(n, choice.effects || {});
         if (!current.repeat) n.policyTree.completed.push(choice.id);
-        n.policyTree.branchHistory.push({ year, title: choice.title, theme: choice.theme });
+        pushCappedHistory(n.policyTree.branchHistory, { year, title: choice.title, theme: choice.theme }, SUPPORT_HISTORY_LIMIT);
         n.policyTree.activeTitle = choice.next;
         const next = n.policyTree.nodes.find(node => node.id === `p${n.policyTree.completed.length - 1}`);
         n.policyTree.currentNodeId = next ? next.id : (n.policyTree.repeatNodeId || choice.id);
@@ -314,6 +356,7 @@ let animationFrame;
 let selectedNationId = -1;
 let continentMap = [];
 let mapDirty = true;
+let renderRevision = 0; // 一時停止中の描画スキップ判定用。表示に影響する変更で増やす
 let hegemonId = -1;
 let hegemonStatus = "";
 let highTensionDuration = 0;
@@ -578,6 +621,7 @@ function initGrid(size) {
     fixedProperNamePool = [];
     isDrawing = true;
     year = 1;
+    renderRevision++;
     document.getElementById('log').innerHTML = '';
 }
 
@@ -882,7 +926,13 @@ function setupInput() {
 
     const renderModeSelect = document.getElementById('renderMode');
     if (renderModeSelect) {
-        const savedRenderMode = localStorage.getItem('terl-render-mode');
+        let savedRenderMode = null;
+        try {
+            savedRenderMode = localStorage.getItem('terl-render-mode');
+        } catch (err) {
+            // プライベートモード等で localStorage が使えなくても起動を止めない。
+            console.warn('localStorage を読み込めませんでした。', err);
+        }
         if (savedRenderMode === 'lightweight' || savedRenderMode === 'standard') {
             renderMode = savedRenderMode;
         }
@@ -890,7 +940,11 @@ function setupInput() {
         renderModeSelect.addEventListener('change', (e) => {
             renderMode = e.target.value === 'lightweight' ? 'lightweight' : 'standard';
             lightweightFrameCounter = 0;
-            localStorage.setItem('terl-render-mode', renderMode);
+            try {
+                localStorage.setItem('terl-render-mode', renderMode);
+            } catch (err) {
+                console.warn('localStorage に保存できませんでした。', err);
+            }
         });
     }
 
@@ -1015,6 +1069,7 @@ function setupInput() {
         document.getElementById('command-attack-modal').style.display = 'none';
         updateNationPanel();
         mapDirty = true;
+        renderRevision++;
     });
 
     document.getElementById('btn-rulebook').addEventListener('click', () => {
@@ -1082,6 +1137,7 @@ function setupInput() {
         n.updateName();
         updateNationPanel();
         mapDirty = true;
+        renderRevision++;
         document.getElementById('edit-nation-modal').style.display = 'none';
         
         log(`${n.name}の国家体制が編集されました。`, "log-info");
@@ -1322,12 +1378,12 @@ function openRelationsModal() {
 
         item.innerHTML = `
             <div style="flex: 1;">
-                <div style="font-weight:bold; color:${t.color}; font-size:1.0em;">${t.name}</div>
+                <div style="font-weight:bold; color:${safeColor(t.color)}; font-size:1.0em;">${escapeHtml(t.name)}</div>
                 <div style="font-size:0.8em; color:#aaa;">GDP: ${formatNum(t.gdp)} | 軍事: ${formatNum(t.getMilitaryPower())}</div>
             </div>
             <div style="text-align:right;">
-                <div style="font-weight:bold; color:${statusColor}; font-size:0.9em; margin-bottom:2px;">${statusText}</div>
-                <div style="font-size:0.8em; color:${relColor}; background:#222; padding:2px 5px; border-radius:3px; display:inline-block; min-width:40px; text-align:center;">
+                <div style="font-weight:bold; color:${safeColor(statusColor, '#ccc')}; font-size:0.9em; margin-bottom:2px;">${escapeHtml(statusText)}</div>
+                <div style="font-size:0.8em; color:${safeColor(relColor, '#ccc')}; background:#222; padding:2px 5px; border-radius:3px; display:inline-block; min-width:40px; text-align:center;">
                     ${relVal > 0 ? "+" : ""}${relVal}
                 </div>
             </div>
@@ -1396,11 +1452,11 @@ function renderAlliancesContent() {
             
             let memberNames = a.members.map(mId => {
                 const n = nations.find(nat => nat.id === mId);
-                return n ? `<span style="color:${n.color}">${n.name}</span>` : "不明";
+                return n ? `<span style="color:${safeColor(n.color)}">${escapeHtml(n.name)}</span>` : "不明";
             }).join(', ');
 
             div.innerHTML = `
-                <div style="font-weight:bold; color:${a.color}; font-size:1.1em; border-bottom:1px solid #444; margin-bottom:5px; padding-bottom:3px;">${a.name}</div>
+                <div style="font-weight:bold; color:${safeColor(a.color)}; font-size:1.1em; border-bottom:1px solid #444; margin-bottom:5px; padding-bottom:3px;">${escapeHtml(a.name)}</div>
                 <div style="font-size:0.9em; margin-bottom:5px;"><b>加盟国:</b> ${memberNames}</div>
                 <div style="font-size:0.8em; color:#ccc;">
                     総GDP: ${formatNum(stats.gdp)} | 総人口: ${formatNum(stats.pop)} | 推定総軍事力: ${formatNum(stats.military)}
@@ -1408,7 +1464,7 @@ function renderAlliancesContent() {
                 <div style="margin-top:10px;">
                     <div style="font-size:0.8em; color:#aaa; margin-bottom:3px;">最近の動向:</div>
                     <div style="max-height:80px; overflow-y:auto; font-size:0.75em; background:rgba(0,0,0,0.3); padding:5px;">
-                        ${a.history.slice(-5).reverse().map(h => `[Y${h.year}] ${h.event}`).join('<br>')}
+                        ${a.history.slice(-5).reverse().map(h => `[Y${escapeHtml(h.year)}] ${escapeHtml(h.event)}`).join('<br>')}
                     </div>
                 </div>
             `;
@@ -1427,14 +1483,14 @@ function renderAlliancesContent() {
 
             let memberNames = o.members.map(mId => {
                 const n = nations.find(nat => nat.id === mId);
-                return n ? `<span style="color:${n.color}">${n.name}</span>` : "不明";
+                return n ? `<span style="color:${safeColor(n.color)}">${escapeHtml(n.name)}</span>` : "不明";
             }).join(', ');
 
             div.innerHTML = `
-                <div style="font-weight:bold; color:#4db8ff; font-size:1.1em; border-bottom:1px solid #444; margin-bottom:5px; padding-bottom:3px;">${o.name}</div>
+                <div style="font-weight:bold; color:#4db8ff; font-size:1.1em; border-bottom:1px solid #444; margin-bottom:5px; padding-bottom:3px;">${escapeHtml(o.name)}</div>
                 <div style="font-size:0.9em; margin-bottom:5px;"><b>加盟国 (${o.members.length}カ国):</b> ${memberNames}</div>
                 <div style="font-size:0.8em; color:#ccc;">
-                    目的: ${getOrganizationPurpose(o)}
+                    目的: ${escapeHtml(getOrganizationPurpose(o))}
                 </div>
             `;
             orgSection.appendChild(div);
@@ -1450,9 +1506,9 @@ function renderAlliancesContent() {
             const inv2 = nations.find(n => n.id === p.invader2Id);
             const target = nations.find(n => n.id === p.targetId);
 
-            const inv1Name = inv1 ? `<span style="color:${inv1.color}">${inv1.name}</span>` : "不明";
-            const inv2Name = inv2 ? `<span style="color:${inv2.color}">${inv2.name}</span>` : "不明";
-            const targetName = target ? `<span style="color:${target.color}">${target.name}</span>` : "不明";
+            const inv1Name = inv1 ? `<span style="color:${safeColor(inv1.color)}">${escapeHtml(inv1.name)}</span>` : "不明";
+            const inv2Name = inv2 ? `<span style="color:${safeColor(inv2.color)}">${escapeHtml(inv2.name)}</span>` : "不明";
+            const targetName = target ? `<span style="color:${safeColor(target.color)}">${escapeHtml(target.name)}</span>` : "不明";
 
             const statusText = p.status === 'ACTIVE' 
                 ? '<span style="color:#ff3b30;">[共同侵攻進行中]</span>' 
@@ -1464,12 +1520,12 @@ function renderAlliancesContent() {
 
             div.innerHTML = `
                 <div style="font-weight:bold; color:#e67e22; font-size:1.05em; border-bottom:1px solid #444; margin-bottom:5px; padding-bottom:3px; display:flex; justify-content:space-between;">
-                    <span>${p.name}</span>
+                    <span>${escapeHtml(p.name)}</span>
                     <span>${statusText}</span>
                 </div>
                 <div style="font-size:0.85em; margin-bottom:3px;"><b>当事国 (侵攻陣営):</b> ${inv1Name} & ${inv2Name}</div>
                 <div style="font-size:0.85em; margin-bottom:3px;"><b>標的国:</b> ${targetName}</div>
-                <div style="font-size:0.75em; color:#aaa;">締結年: 第${p.signedYear}年</div>
+                <div style="font-size:0.75em; color:#aaa;">締結年: 第${escapeHtml(p.signedYear)}年</div>
             `;
             pactSection.appendChild(div);
         });
@@ -1535,14 +1591,14 @@ function renderRankingContent() {
 
     const createTable = (title, list, valueFn, formatFn) => {
         const section = document.createElement('div');
-        section.innerHTML = `<h3 class="ranking-section-title">${title}</h3>`;
+        section.innerHTML = `<h3 class="ranking-section-title">${escapeHtml(title)}</h3>`;
         
         const table = document.createElement('table');
         table.className = 'ranking-table';
         
         // Header
         const thead = document.createElement('thead');
-        thead.innerHTML = `<tr><th style="width:30px">#</th><th>国家名</th><th style="width: 40%;"></th><th style="text-align:right;">${title.split(' ')[0]}</th></tr>`;
+        thead.innerHTML = `<tr><th style="width:30px">#</th><th>国家名</th><th style="width: 40%;"></th><th style="text-align:right;">${escapeHtml(title.split(' ')[0])}</th></tr>`;
         table.appendChild(thead);
         
         // Body
@@ -1555,16 +1611,16 @@ function renderRankingContent() {
         sorted.forEach((d, index) => {
             const tr = document.createElement('tr');
             const val = valueFn(d);
-            const percent = (val / maxVal) * 100;
+            const percent = Number.isFinite(val / maxVal) ? Math.min(100, Math.max(0, (val / maxVal) * 100)) : 0;
             tr.innerHTML = `
                 <td>${index + 1}</td>
-                <td style="color:${d.color}; font-weight:bold;">${d.name}</td>
+                <td style="color:${safeColor(d.color)}; font-weight:bold;">${escapeHtml(d.name)}</td>
                 <td>
                     <div class="rank-bar-container">
-                        <div class="rank-bar" style="width: ${percent}%; background-color: ${d.color};"></div>
+                        <div class="rank-bar" style="width: ${percent}%; background-color: ${safeColor(d.color)};"></div>
                     </div>
                 </td>
-                <td style="text-align:right;">${formatFn ? formatFn(val) : val}</td>
+                <td style="text-align:right;">${escapeHtml(formatFn ? formatFn(val) : val)}</td>
             `;
             tbody.appendChild(tr);
         });
@@ -1808,7 +1864,7 @@ function handleHover(e) {
                 hoverInfo.style.display = 'block';
                 hoverInfo.style.left = tooltipX + 'px';
                 hoverInfo.style.top = tooltipY + 'px';
-                hoverInfo.innerHTML = `<b>${n.name}</b><br>人口: ${formatNum(n.pop)}<br>気候: ${climate.name}`;
+                hoverInfo.innerHTML = `<b>${escapeHtml(n.name)}</b><br>人口: ${escapeHtml(formatNum(n.pop))}<br>気候: ${escapeHtml(climate.name)}`;
                 return;
             }
         }
@@ -1816,7 +1872,7 @@ function handleHover(e) {
             hoverInfo.style.display = 'block';
             hoverInfo.style.left = tooltipX + 'px';
             hoverInfo.style.top = tooltipY + 'px';
-            hoverInfo.innerHTML = `<b>${climate.name}</b><br>標高: ${Math.round((elevationGrid[idx] || 0) * 100)}%`;
+            hoverInfo.innerHTML = `<b>${escapeHtml(climate.name)}</b><br>標高: ${Math.round((elevationGrid[idx] || 0) * 100)}%`;
             return;
         }
     }
@@ -1829,6 +1885,7 @@ function applyTileChange(idx, targetType) {
 
     grid[idx] = targetType;
     mapDirty = true;
+    renderRevision++;
 
     // Handle terrain change logic during simulation (or any time owner exists)
     if (targetType === 0) { // To Water
@@ -1900,6 +1957,7 @@ function generateWorld() {
     // 3. 大陸情報の更新
     updateContinents();
 
+    renderRevision++;
     log("世界が生成されました。歴史が始まります。", "log-info");
 }
 
@@ -2104,7 +2162,7 @@ class Alliance {
     }
 
     addHistory(event) {
-        this.history.push({ year: year, event: event });
+        pushCappedHistory(this.history, { year: year, event: event });
     }
 
     updateCentroid() {
@@ -2341,7 +2399,7 @@ class Nation {
     }
 
     addHistory(event) {
-        this.history.push({ year: year, event: event });
+        pushCappedHistory(this.history, { year: year, event: event });
     }
 
     generateBaseName() {
@@ -3317,7 +3375,18 @@ gameWorker.onmessage = function(e) {
     }
 };
 
+let lastLoopErrorLogAt = 0;
+function reportLoopError(err) {
+    // 例外が毎フレーム起きてもコンソールを埋め尽くさないよう間引く。
+    const now = Date.now();
+    if (now - lastLoopErrorLogAt >= 5000) {
+        lastLoopErrorLogAt = now;
+        console.error('ゲームループでエラーが発生しました。', err);
+    }
+}
+
 function updateGame() {
+    try {
     if (!isDrawing && !isPaused) {
         frameCounter++;
         // 速度スライダー(1-20)は指数スケール: 最小で1年/秒、10で従来の
@@ -3353,7 +3422,7 @@ function updateGame() {
                 const h = nations.find(n => n.id === hegemonId);
                 if (h) {
                     hEl.innerText = h.name + " (" + hegemonStatus + ")";
-                    hEl.style.color = h.color;
+                    hEl.style.color = safeColor(h.color, '#ccc');
                 } else {
                     hEl.innerText = "なし";
                     hEl.style.color = "#ccc";
@@ -3381,31 +3450,76 @@ function updateGame() {
             }
         }
     }
+    } catch (err) {
+        // 破損セーブ等で例外が起きても画面全体を止めない。
+        // 中途半端なティックを繰り返して状態をさらに壊さないよう一時停止し、
+        // ユーザーが再開・ロードし直せる状態を保つ。
+        isPaused = true;
+        reportLoopError(err);
+    }
 }
 
+let lastPausedRenderSignature = null;
+
 function loop() {
-    // 軽量モードは描画を30FPS相当に抑え、シミュレーションの進行は止めない。
-    if (renderMode === 'lightweight' && (++lightweightFrameCounter % 2 !== 0)) {
+    try {
+        // 軽量モードは描画を30FPS相当に抑え、シミュレーションの進行は止めない。
+        if (renderMode === 'lightweight' && (++lightweightFrameCounter % 2 !== 0)) {
+            return;
+        }
+
+        if (isPaused) {
+            // 一時停止中は状態が変わらない限り全タイル描画と国家パネルの
+            // DOM再構築を繰り返さない。ズーム/パン/地図モード/選択/地形編集
+            // (renderRevision) 等、表示に影響する要素が変われば再描画する。
+            // なお戦術矢印のアニメーションは一時停止中は静止する。
+            const selected = selectedNationId !== -1
+                ? nations.find(n => n.id === selectedNationId) : null;
+            const signature = [
+                renderRevision, width, height, canvas.width, canvas.height,
+                window.devicePixelRatio || 1, mapMode, renderMode, activeScenario,
+                zoomLevel, panX, panY, isDrawing, isTerrainEditMode,
+                selectedNationId, selected ? selected.name : '',
+                selected ? selected.color : '',
+                selected ? selected.atWarWith.join(',') : '',
+                nations.length, alliances.length, year
+            ].join('|');
+            if (signature === lastPausedRenderSignature) return;
+            lastPausedRenderSignature = signature;
+        } else {
+            lastPausedRenderSignature = null;
+        }
+
+        const dpr = window.devicePixelRatio || 1;
+        ctx.fillStyle = "#222";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        ctx.save();
+        ctx.scale(dpr, dpr);
+
+        renderMap();
+
+        // Logic is now handled by updateGame via Worker
+
+        if (selectedNationId !== -1) updateNationPanel();
+
+        ctx.restore();
+    } catch (err) {
+        // 描画/パネル更新で例外が起きても rAF を止めない (finally で再予約)。
+        // 次フレームで再試行できるよう署名を破棄し、save 済みの変換を戻す。
+        lastPausedRenderSignature = null;
+        reportLoopError(err);
+        try {
+            // renderMap 内の save が残っている場合も含めて巻き戻す。
+            // スタックが空の状態での restore は無害。
+            for (let i = 0; i < 4; i++) ctx.restore();
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+        } catch (restoreErr) {
+            // canvas が使えない状態ではこれ以上できることがない。
+        }
+    } finally {
         animationFrame = requestAnimationFrame(loop);
-        return;
     }
-
-    const dpr = window.devicePixelRatio || 1;
-    ctx.fillStyle = "#222";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-    ctx.save();
-    ctx.scale(dpr, dpr);
-
-    renderMap();
-    
-    // Logic is now handled by updateGame via Worker
-
-    if (selectedNationId !== -1) updateNationPanel();
-
-    ctx.restore();
-
-    animationFrame = requestAnimationFrame(loop);
 }
 
 function getOperationName(attacker, defender) {
@@ -4680,8 +4794,7 @@ function handlePolitics(n) {
             n.parties.forEach(p => {
                 historyEntry.parties.push({ name: p.name, color: p.color, support: p.support });
             });
-            n.supportHistory.push(historyEntry);
-            if (n.supportHistory.length > 100) n.supportHistory.shift();
+            pushCappedHistory(n.supportHistory, historyEntry, SUPPORT_HISTORY_LIMIT);
         }
     }
 
@@ -5448,9 +5561,8 @@ function simulateDomesticPolitics(n) {
         n.parties.forEach(p => {
             historyEntry.parties.push({ name: p.name, color: p.color, support: p.support });
         });
-        n.supportHistory.push(historyEntry);
         // Keep last 100 years
-        if (n.supportHistory.length > 100) n.supportHistory.shift();
+        pushCappedHistory(n.supportHistory, historyEntry, SUPPORT_HISTORY_LIMIT);
     }
 
     // 2. Random Events (Enhanced)
@@ -8788,7 +8900,7 @@ function updateNationPanel() {
     if (!n) return;
 
     document.getElementById('n-name').innerText = n.name + (n.isDead ? " (滅亡)" : "");
-    document.getElementById('n-name').style.color = n.color;
+    document.getElementById('n-name').style.color = safeColor(n.color, '#ccc');
     document.getElementById('n-leader').innerText = n.leader;
     
     document.getElementById('n-eco').innerText = n.ecoIdeology || '-';
@@ -8852,7 +8964,7 @@ function updateNationPanel() {
             politicsDiv.innerHTML = `
                 <h3>国内政治状況</h3>
                 <div id="pol-pres-info"></div>
-                <h4 style="margin:5px 0; color:#ccc; font-size:0.9em;">議席分布 (全${n.parliamentSize}席)</h4>
+                <h4 style="margin:5px 0; color:#ccc; font-size:0.9em;">議席分布 (全${escapeHtml(n.parliamentSize)}席)</h4>
                 <canvas id="parliament-chart" width="280" height="100" style="background:#222; margin-bottom:5px; border-radius:4px;"></canvas>
                 <div id="pol-party-list" style="margin-top:10px;"></div>
                 <div id="pol-history-section" style="display:none;">
@@ -8883,18 +8995,18 @@ function updateNationPanel() {
                  const govStatus = n.isDividedGovernment ? '<span style="color:#e74c3c">ねじれ (Divided)</span>' : '<span style="color:#2ecc71">安定多数 (Unified)</span>';
                  
                  info.innerHTML = `
-                    <div class="stat-row"><span>大統領:</span> <span style="font-weight:bold;">${n.president.name}</span> (${n.president.party})</div>
+                    <div class="stat-row"><span>大統領:</span> <span style="font-weight:bold;">${escapeHtml(n.president.name)}</span> (${escapeHtml(n.president.party)})</div>
                     <div class="stat-row"><span>支持率:</span> <span style="color:${approvalColor}; font-weight:bold;">${n.president.approval.toFixed(1)}%</span></div>
-                    <div class="stat-row"><span>任期:</span> <span>${n.president.term}期目</span></div>
+                    <div class="stat-row"><span>任期:</span> <span>${escapeHtml(n.president.term)}期目</span></div>
                     <div class="stat-row"><span>議会状況:</span> <span>${govStatus}</span></div>
-                    <div class="stat-row"><span>次期選挙:</span> <span>${n.electionYear}年 (中間: ${n.midtermYear}年)</span></div>
+                    <div class="stat-row"><span>次期選挙:</span> <span>${escapeHtml(n.electionYear)}年 (中間: ${escapeHtml(n.midtermYear)}年)</span></div>
                  `;
             } else {
                  // Standard Democracy
                  const systemName = n.partySystem === 'TWO_PARTY' ? '二大政党制' : '多党制';
                  info.innerHTML = `
-                    <div class="stat-row"><span>指導者:</span> <span style="font-weight:bold;">${n.leader}</span></div>
-                    <div class="stat-row"><span>政党制:</span> <span>${systemName}</span></div>
+                    <div class="stat-row"><span>指導者:</span> <span style="font-weight:bold;">${escapeHtml(n.leader)}</span></div>
+                    <div class="stat-row"><span>政党制:</span> <span>${escapeHtml(systemName)}</span></div>
                  `;
             }
         }
@@ -8905,9 +9017,9 @@ function updateNationPanel() {
             let html = '';
             n.parties.forEach(p => {
                 html += `<div style="font-size:0.8em; margin-bottom:2px; display:flex; align-items:center;">
-                    <span style="display:inline-block; width:10px; height:10px; background:${p.color}; margin-right:5px; border-radius:50%;"></span>
-                    <span style="color:${p.color}; font-weight:bold; flex:1;">${p.name}</span>
-                    <span style="margin-right:10px;">${p.seats}席</span>
+                    <span style="display:inline-block; width:10px; height:10px; background:${safeColor(p.color)}; margin-right:5px; border-radius:50%;"></span>
+                    <span style="color:${safeColor(p.color)}; font-weight:bold; flex:1;">${escapeHtml(p.name)}</span>
+                    <span style="margin-right:10px;">${escapeHtml(p.seats)}席</span>
                     <span>${p.support.toFixed(1)}%</span>
                 </div>`;
             });
@@ -8985,15 +9097,15 @@ function renderPolicyTree(n) {
     const history = n.policyTree.branchHistory || [];
     const completed = new Set(n.policyTree.completed || []);
     const current = n.policyTree.nodes.find(node => node.id === n.policyTree.currentNodeId);
-    let html = `<div style="font-size:0.8em;color:var(--text-secondary);margin-bottom:8px;">現在: <strong style="color:#fff;">${n.policyTree.activeTitle}</strong><br>次の判断: 第${n.policyTree.nextDecisionYear}年</div>`;
+    let html = `<div style="font-size:0.8em;color:var(--text-secondary);margin-bottom:8px;">現在: <strong style="color:#fff;">${escapeHtml(n.policyTree.activeTitle)}</strong><br>次の判断: 第${escapeHtml(n.policyTree.nextDecisionYear)}年</div>`;
     if (history.length) {
-        html += history.map(item => `<div style="padding:5px 7px;margin:4px 0;background:rgba(57,255,20,0.08);border-left:3px solid #39ff14;font-size:0.78em;">✓ Y${item.year} ${item.title}</div>`).join('');
+        html += history.map(item => `<div style="padding:5px 7px;margin:4px 0;background:rgba(57,255,20,0.08);border-left:3px solid #39ff14;font-size:0.78em;">✓ Y${escapeHtml(item.year)} ${escapeHtml(item.title)}</div>`).join('');
     }
     if (current && current.choices) {
         html += `<div style="margin-top:8px;font-size:0.8em;color:#00f0ff;">次の分岐候補</div>`;
         html += current.choices.map(choice => {
             const selected = completed.has(choice.id);
-            return `<div style="padding:6px 7px;margin:4px 0;border:1px solid ${selected ? '#39ff14' : 'rgba(255,255,255,0.1)'};border-radius:4px;opacity:${selected ? 0.65 : 1};"><div style="font-size:0.82em;font-weight:bold;">${choice.icon || '◇'} ${choice.title}</div><div style="font-size:0.72em;color:var(--text-secondary);">${choice.desc}</div></div>`;
+            return `<div style="padding:6px 7px;margin:4px 0;border:1px solid ${selected ? '#39ff14' : 'rgba(255,255,255,0.1)'};border-radius:4px;opacity:${selected ? 0.65 : 1};"><div style="font-size:0.82em;font-weight:bold;">${escapeHtml(choice.icon || '◇')} ${escapeHtml(choice.title)}</div><div style="font-size:0.72em;color:var(--text-secondary);">${escapeHtml(choice.desc)}</div></div>`;
         }).join('');
     }
     panel.innerHTML = html;
@@ -9088,6 +9200,233 @@ function saveGame() {
     log("ゲームをセーブしました。", "log-info");
 }
 
+// ---- セーブデータ (.terl) の検証・サニタイズ ----
+// .terl は任意のJSONになり得るため、読込時に型を揃えてから使う。
+// 旧セーブに無いフィールドはデフォルト値で補い、互換性を保つ。
+function normalizeHistoryEntries(value, limit = HISTORY_LIMIT) {
+    if (!Array.isArray(value)) return [];
+    return value
+        .filter(h => h && typeof h === 'object')
+        .slice(-limit)
+        .map(h => ({
+            year: toFiniteNumber(h.year, 0),
+            event: toSafeString(h.event, '', 500)
+        }));
+}
+
+function normalizeIdArray(value) {
+    if (!Array.isArray(value)) return [];
+    return [...new Set(value.filter(v => Number.isInteger(v)))];
+}
+
+function normalizeNumberRecord(value) {
+    const record = {};
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return record;
+    for (const [key, v] of Object.entries(value)) {
+        if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+        if (Number.isFinite(v)) record[key] = v;
+    }
+    return record;
+}
+
+function normalizeCentroid(value) {
+    return {
+        x: toFiniteNumber(value && value.x, 0),
+        y: toFiniteNumber(value && value.y, 0)
+    };
+}
+
+function sanitizePolicyTree(n) {
+    const tree = n.policyTree;
+    const isValidNode = node => node && typeof node === 'object'
+        && typeof node.id === 'string'
+        && Array.isArray(node.choices)
+        && node.choices.every(c => c && typeof c === 'object');
+    if (!tree || typeof tree !== 'object' || !Array.isArray(tree.nodes)
+        || tree.nodes.length === 0 || tree.nodes.length > 50
+        || !tree.nodes.every(isValidNode)) {
+        n.policyTree = generatePolicyTree(n);
+        return;
+    }
+    tree.nodes.forEach(node => {
+        node.title = toSafeString(node.title, '', 200);
+        node.desc = toSafeString(node.desc, '', 500);
+        node.theme = toSafeString(node.theme, '', 100);
+        node.choices = node.choices.slice(0, 20).map(choice => ({
+            ...choice,
+            id: toSafeString(choice.id, '', 100),
+            title: toSafeString(choice.title, '', 200),
+            desc: toSafeString(choice.desc, '', 500),
+            next: toSafeString(choice.next, '', 200),
+            theme: toSafeString(choice.theme, '', 100),
+            icon: toSafeString(choice.icon, '◇', 10),
+            effects: normalizeNumberRecord(choice.effects),
+            tags: Array.isArray(choice.tags)
+                ? choice.tags.filter(t => typeof t === 'string').slice(0, 20) : []
+        }));
+    });
+    tree.completed = Array.isArray(tree.completed)
+        ? tree.completed.filter(v => typeof v === 'string').slice(0, 100) : [];
+    tree.branchHistory = (Array.isArray(tree.branchHistory) ? tree.branchHistory : [])
+        .filter(h => h && typeof h === 'object')
+        .slice(-SUPPORT_HISTORY_LIMIT)
+        .map(h => ({
+            year: toFiniteNumber(h.year, 0),
+            title: toSafeString(h.title, '', 200),
+            theme: toSafeString(h.theme, '', 100)
+        }));
+    tree.activeTitle = toSafeString(tree.activeTitle, '初期方針', 200);
+    tree.currentNodeId = toSafeString(tree.currentNodeId, 'root', 100);
+    tree.repeatNodeId = toSafeString(tree.repeatNodeId, '', 100);
+    tree.nextDecisionYear = toFiniteNumber(tree.nextDecisionYear, year + 10);
+}
+
+function sanitizeLoadedNation(n, mapLength) {
+    n.color = safeColor(n.color);
+    n.baseName = toSafeString(n.baseName, toSafeString(n.name, '不明'));
+    n.name = toSafeString(n.name, n.baseName);
+    n.leader = toSafeString(n.leader, '-');
+    n.religion = toSafeString(n.religion, '-');
+    n.cultureType = n.cultureType === 'KANJI' ? 'KANJI' : 'ALPHABET';
+    n.sysBroad = toSafeString(n.sysBroad, '権威主義', 100);
+    n.sysDetailed = toSafeString(n.sysDetailed, toSafeString(n.govType, '絶対君主制', 100), 100);
+    n.govType = toSafeString(n.govType, n.sysDetailed, 100);
+    n.sovereign = toSafeString(n.sovereign, '-', 100);
+    n.stateStruct = toSafeString(n.stateStruct, '単一国家', 100);
+    n.ecoIdeology = toSafeString(n.ecoIdeology, '-', 100);
+    n.parentName = typeof n.parentName === 'string' ? n.parentName.slice(0, 200) : '';
+    n.aiDoctrine = toSafeString(n.aiDoctrine, 'BALANCED', 50);
+    n.partySystem = n.partySystem === 'TWO_PARTY' ? 'TWO_PARTY' : 'MULTI_PARTY';
+
+    n.pop = Math.max(0, toFiniteNumber(n.pop, 1000));
+    n.gdp = Math.max(0, toFiniteNumber(n.gdp, 100));
+    n.industry = Math.max(0, toFiniteNumber(n.industry, 10));
+    n.tech = Math.min(TECH_LEVELS.length - 1, Math.max(0, Math.floor(toFiniteNumber(n.tech, 0))));
+    n.stability = clamp(toFiniteNumber(n.stability, 100), 0, 100);
+    n.governance = toFiniteNumber(n.governance, 50);
+    n.unrest = Math.max(0, toFiniteNumber(n.unrest, 0));
+    n.soldiers = Math.max(0, toFiniteNumber(n.soldiers, 0));
+    n.soldierQuality = toFiniteNumber(n.soldierQuality, 1);
+    n.equipQuality = toFiniteNumber(n.equipQuality, 1);
+    n.tanks = Math.max(0, toFiniteNumber(n.tanks, 0));
+    n.ships = Math.max(0, toFiniteNumber(n.ships, 0));
+    n.regimeNumber = Math.max(1, Math.floor(toFiniteNumber(n.regimeNumber, 1)));
+    n.masterId = Number.isInteger(n.masterId) ? n.masterId : -1;
+    n.allianceId = Number.isInteger(n.allianceId) ? n.allianceId : -1;
+    n.puppetSince = toFiniteNumber(n.puppetSince, 0);
+    n.rebellionCooldown = toFiniteNumber(n.rebellionCooldown, 0);
+    n.aiLastActionYear = toFiniteNumber(n.aiLastActionYear, 0);
+    n.aiWarWeariness = toFiniteNumber(n.aiWarWeariness, 0);
+    n.megaCoreTiles = Math.max(0, toFiniteNumber(n.megaCoreTiles, 0));
+    n.lastEnclaveSaleYear = toFiniteNumber(n.lastEnclaveSaleYear, -1);
+    n.lastGdp = toFiniteNumber(n.lastGdp, n.gdp);
+    n.lastHistoryYear = toFiniteNumber(n.lastHistoryYear, 0);
+    n.parliamentSize = Math.max(1, Math.floor(toFiniteNumber(n.parliamentSize, 100)));
+    n.electionYear = toFiniteNumber(n.electionYear, 0);
+    n.midtermYear = toFiniteNumber(n.midtermYear, 0);
+    n.visualAngle = toFiniteNumber(n.visualAngle, 0);
+    n.largestComponentSize = Math.max(0, toFiniteNumber(n.largestComponentSize, 0));
+
+    n.isDead = n.isDead === true;
+    n.isRebel = n.isRebel === true;
+    n.isPuppet = n.isPuppet === true;
+    n.isGrandEmpire = n.isGrandEmpire === true;
+    n.isIsolationist = n.isIsolationist === true;
+    n.isolationismManual = n.isolationismManual === true;
+    n.isDividedGovernment = n.isDividedGovernment === true;
+
+    n.tiles = Array.isArray(n.tiles)
+        ? [...new Set(n.tiles.filter(t => Number.isInteger(t) && t >= 0 && t < mapLength))]
+        : [];
+    n.megaHomelandTiles = Array.isArray(n.megaHomelandTiles)
+        ? n.megaHomelandTiles.filter(t => Number.isInteger(t) && t >= 0 && t < mapLength)
+        : [];
+    n.cities = (Array.isArray(n.cities) ? n.cities : [])
+        .filter(c => c && typeof c === 'object'
+            && Number.isInteger(c.tileIdx) && c.tileIdx >= 0 && c.tileIdx < mapLength)
+        .map(c => {
+            c.name = toSafeString(c.name, '都市');
+            c.nationId = Number.isInteger(c.nationId) ? c.nationId : n.id;
+            c.unrest = toFiniteNumber(c.unrest, 0);
+            c.partySupport = normalizeNumberRecord(c.partySupport);
+            return c;
+        });
+    // 系譜を含まない新形式のセーブとの互換性を保つ。
+    n.history = normalizeHistoryEntries(n.history);
+    n.supportHistory = (Array.isArray(n.supportHistory) ? n.supportHistory : [])
+        .filter(h => h && typeof h === 'object')
+        .slice(-SUPPORT_HISTORY_LIMIT)
+        .map(h => ({
+            year: toFiniteNumber(h.year, 0),
+            parties: (Array.isArray(h.parties) ? h.parties : [])
+                .filter(pd => pd && typeof pd === 'object')
+                .slice(0, 20)
+                .map(pd => ({
+                    name: toSafeString(pd.name, ''),
+                    color: safeColor(pd.color),
+                    support: toFiniteNumber(pd.support, 0)
+                }))
+        }));
+    n.relations = normalizeNumberRecord(n.relations);
+    n.warStartedAt = normalizeNumberRecord(n.warStartedAt);
+    n.defensiveWins = normalizeNumberRecord(n.defensiveWins);
+    n.warContribution = normalizeNumberRecord(n.warContribution);
+    n.isolationWarTargets = normalizeNumberRecord(n.isolationWarTargets);
+    n.atWarWith = normalizeIdArray(n.atWarWith);
+    n.allies = normalizeIdArray(n.allies);
+    n.organizationIds = normalizeIdArray(n.organizationIds);
+    n.centroid = normalizeCentroid(n.centroid);
+    n.visualCentroid = normalizeCentroid(n.visualCentroid);
+
+    n.parties = (Array.isArray(n.parties) ? n.parties : [])
+        .filter(pd => pd && typeof pd === 'object')
+        .slice(0, 20)
+        .map(pd => ({
+            name: toSafeString(pd.name, '政党'),
+            color: safeColor(pd.color),
+            support: toFiniteNumber(pd.support, 0),
+            seats: Math.max(0, Math.floor(toFiniteNumber(pd.seats, 0))),
+            ideology: toSafeString(pd.ideology, '', 100)
+        }));
+    n.president = (n.president && typeof n.president === 'object')
+        ? {
+            name: toSafeString(n.president.name, n.leader),
+            party: toSafeString(n.president.party, ''),
+            ideology: toSafeString(n.president.ideology, '', 100),
+            approval: clamp(toFiniteNumber(n.president.approval, 50), 0, 100),
+            term: Math.max(1, Math.floor(toFiniteNumber(n.president.term, 1)))
+        }
+        : null;
+}
+
+function sanitizeLoadedAlliance(a) {
+    a.id = Number.isInteger(a.id) ? a.id : -1;
+    a.name = toSafeString(a.name, '同盟');
+    a.leaderId = Number.isInteger(a.leaderId) ? a.leaderId : -1;
+    a.color = safeColor(a.color);
+    a.members = normalizeIdArray(a.members);
+    a.history = normalizeHistoryEntries(a.history);
+    a.visualCentroid = normalizeCentroid(a.visualCentroid);
+    a.visualAngle = toFiniteNumber(a.visualAngle, 0);
+    a.largestComponentSize = Math.max(0, toFiniteNumber(a.largestComponentSize, 0));
+}
+
+function sanitizeLoadedOrganization(o) {
+    o.id = Number.isInteger(o.id) ? o.id : -1;
+    o.name = toSafeString(o.name, '国際機関');
+    o.members = normalizeIdArray(o.members);
+}
+
+function sanitizeLoadedPact(p) {
+    p.id = Number.isInteger(p.id) ? p.id : -1;
+    p.name = toSafeString(p.name, '秘密分割協定');
+    p.invader1Id = Number.isInteger(p.invader1Id) ? p.invader1Id : -1;
+    p.invader2Id = Number.isInteger(p.invader2Id) ? p.invader2Id : -1;
+    p.targetId = Number.isInteger(p.targetId) ? p.targetId : -1;
+    p.signedYear = toFiniteNumber(p.signedYear, 0);
+    p.status = toSafeString(p.status, '', 50);
+}
+
 function loadGame(file) {
     if (!file) return;
 
@@ -9099,15 +9438,21 @@ function loadGame(file) {
             const data = JSON.parse(text);
 
             // 破損ファイルや別形式の JSON を、途中まで反映してから失敗させない。
+            // グローバル変数へ代入する前に、必須フィールドの存在・型をすべて確認する。
             const isArrayOfLength = (value, length) => Array.isArray(value) && value.length === length;
             const mapLength = Number.isInteger(data && data.width) && Number.isInteger(data && data.height)
                 ? data.width * data.height : -1;
-            if (!data || !Number.isInteger(data.width) || !Number.isInteger(data.height)
+            if (!data || typeof data !== 'object' || Array.isArray(data)
+                || !Number.isInteger(data.width) || !Number.isInteger(data.height)
                 || data.width <= 0 || data.height <= 0
                 || mapLength > 4_000_000
                 || !isArrayOfLength(data.grid, mapLength)
                 || !isArrayOfLength(data.ownerGrid, mapLength)
-                || !Array.isArray(data.nations)) {
+                || !Array.isArray(data.nations)
+                || data.nations.length > 10000
+                || (data.alliances !== undefined && !Array.isArray(data.alliances))
+                || (data.organizations !== undefined && !Array.isArray(data.organizations))
+                || (data.partitionPacts !== undefined && !Array.isArray(data.partitionPacts))) {
                 throw new Error('セーブデータの形式が正しくありません');
             }
 
@@ -9116,119 +9461,147 @@ function loadGame(file) {
             const isNumberArray = value => Array.isArray(value) && value.every(Number.isFinite);
             if (!isNumberArray(data.grid) || !isNumberArray(data.ownerGrid)
                 || (data.elevationGrid !== undefined && !isNumberArray(data.elevationGrid))
+                || (data.climateGrid !== undefined && !isNumberArray(data.climateGrid))
                 || (data.militaryGrid !== undefined && !isNumberArray(data.militaryGrid))) {
                 throw new Error('マップデータが壊れています');
             }
 
             // 旧セーブには追加前の配列が存在しないことがある。
             const loadedNations = data.nations;
-            if (loadedNations.some(n => !n || typeof n !== 'object' || !Number.isFinite(n.id))) {
+            if (loadedNations.some(n => !n || typeof n !== 'object' || !Number.isInteger(n.id))
+                || new Set(loadedNations.map(n => n.id)).size !== loadedNations.length) {
                 throw new Error('国家データが壊れています');
             }
             const loadedAlliances = Array.isArray(data.alliances) ? data.alliances : [];
-            if (loadedAlliances.some(a => !a || typeof a !== 'object')) {
-                throw new Error('同盟データが壊れています');
+            const loadedOrganizations = Array.isArray(data.organizations) ? data.organizations : [];
+            const loadedPacts = Array.isArray(data.partitionPacts) ? data.partitionPacts : [];
+            if (loadedAlliances.length > 10000 || loadedOrganizations.length > 10000
+                || loadedPacts.length > 10000
+                || loadedAlliances.some(a => !a || typeof a !== 'object')
+                || loadedOrganizations.some(o => !o || typeof o !== 'object')
+                || loadedPacts.some(p => !p || typeof p !== 'object')) {
+                throw new Error('同盟・国際機関データが壊れています');
             }
+
+            // 文字列・色・数値・配列の型をここで揃える (XSS対策と例外防止)。
+            loadedNations.forEach(n => sanitizeLoadedNation(n, mapLength));
+            loadedAlliances.forEach(sanitizeLoadedAlliance);
+            loadedOrganizations.forEach(sanitizeLoadedOrganization);
+            loadedPacts.forEach(sanitizeLoadedPact);
+            const loadedGrid = data.grid.map(v => {
+                const t = Math.floor(v);
+                return t >= 0 && t <= 4 ? t : 0;
+            });
+            const loadedOwnerGrid = data.ownerGrid.map(v => Number.isInteger(v) ? v : -1);
+            const hasClimateGrid = isArrayOfLength(data.climateGrid, mapLength);
+            const loadedClimateGrid = hasClimateGrid
+                ? data.climateGrid.map(v => Math.min(6, Math.max(0, Math.floor(v))))
+                : new Array(mapLength).fill(0);
 
             width = data.width;
             height = data.height;
-            currentScenario = data.currentScenario || 'BLITZKRIEG';
-            activeScenario = data.activeScenario || currentScenario;
-            grid = data.grid;
-            elevationGrid = isArrayOfLength(data.elevationGrid, width * height)
-                ? data.elevationGrid : new Array(width * height).fill(0);
-            const hasClimateGrid = isArrayOfLength(data.climateGrid, width * height);
-            climateGrid = hasClimateGrid ? data.climateGrid : new Array(width * height).fill(0);
-            militaryGrid = isArrayOfLength(data.militaryGrid, width * height)
-                ? data.militaryGrid : new Array(width * height).fill(0);
-            ownerGrid = data.ownerGrid;
+            currentScenario = toSafeString(data.currentScenario, 'BLITZKRIEG', 50);
+            activeScenario = toSafeString(data.activeScenario, currentScenario, 50);
+            grid = loadedGrid;
+            elevationGrid = isArrayOfLength(data.elevationGrid, mapLength)
+                ? data.elevationGrid : new Array(mapLength).fill(0);
+            climateGrid = loadedClimateGrid;
+            militaryGrid = isArrayOfLength(data.militaryGrid, mapLength)
+                ? data.militaryGrid : new Array(mapLength).fill(0);
+            ownerGrid = loadedOwnerGrid;
             if (!hasClimateGrid) generateClimateMap();
             nations = loadedNations;
-            nationIdCounter = Number.isInteger(data.nationIdCounter) ? data.nationIdCounter : 0;
-            alliances = Array.isArray(data.alliances) ? data.alliances : [];
-            allianceIdCounter = Number.isInteger(data.allianceIdCounter) ? data.allianceIdCounter : 0;
-            organizations = Array.isArray(data.organizations) ? data.organizations : [];
-            orgIdCounter = Number.isInteger(data.orgIdCounter) ? data.orgIdCounter : 0;
-            year = Number.isFinite(data.year) ? data.year : 1;
-            worldTension = Number.isFinite(data.worldTension) ? data.worldTension : 0;
+            const nextIdAfter = (items, counter) => Math.max(
+                Number.isInteger(counter) ? counter : 0,
+                items.reduce((max, item) => Math.max(max, item.id + 1), 0));
+            nationIdCounter = nextIdAfter(nations, data.nationIdCounter);
+            alliances = loadedAlliances;
+            allianceIdCounter = nextIdAfter(alliances, data.allianceIdCounter);
+            organizations = loadedOrganizations;
+            orgIdCounter = nextIdAfter(organizations, data.orgIdCounter);
+            year = toFiniteNumber(data.year, 1);
+            worldTension = clamp(toFiniteNumber(data.worldTension, 0), 0, 100);
             hasExperiencedHighWorldTension = data.hasExperiencedHighWorldTension !== undefined
-                ? data.hasExperiencedHighWorldTension
+                ? data.hasExperiencedHighWorldTension === true
                 : worldTension >= 70;
             isUnitedNationsEstablished = data.isUnitedNationsEstablished !== undefined
-                ? data.isUnitedNationsEstablished
+                ? data.isUnitedNationsEstablished === true
                 : organizations.some(org => org.name === UNITED_NATIONS_NAME);
             hegemonId = Number.isInteger(data.hegemonId) ? data.hegemonId : -1;
-            hegemonStatus = data.hegemonStatus || '';
-            highTensionDuration = Number.isFinite(data.highTensionDuration) ? data.highTensionDuration : 0;
-            isDemocracyAwakened = data.isDemocracyAwakened || false;
-            isSocialismSprouted = data.isSocialismSprouted || false;
-            isDemocracyDefeated = data.isDemocracyDefeated || false;
-            isSocialismDefeated = data.isSocialismDefeated || false;
-            hasHadDemocracy = data.hasHadDemocracy || false;
-            hasHadSocialism = data.hasHadSocialism || false;
-            isWorldUnified = data.isWorldUnified || false;
-            internationalAllianceId = data.internationalAllianceId !== undefined ? data.internationalAllianceId : -1;
-            internationalVersion = data.internationalVersion || 1;
-            hasShownInternationalModal = data.hasShownInternationalModal || false;
-            alliedNationsId = data.alliedNationsId !== undefined ? data.alliedNationsId : -1;
-            hasShownAlliedNationsModal = data.hasShownAlliedNationsModal || false;
-            isSpecialAlliancesEnabled = data.isSpecialAlliancesEnabled !== undefined ? data.isSpecialAlliancesEnabled : false;
-            isEventModalEnabled = data.isEventModalEnabled !== undefined ? data.isEventModalEnabled : false;
-            isIslandDefenseEnabled = data.isIslandDefenseEnabled !== undefined ? data.isIslandDefenseEnabled : true;
-            isIsolationismEnabled = data.isIsolationismEnabled !== undefined ? data.isIsolationismEnabled : true;
+            hegemonStatus = typeof data.hegemonStatus === 'string'
+                ? data.hegemonStatus.slice(0, 100) : '';
+            highTensionDuration = toFiniteNumber(data.highTensionDuration, 0);
+            isDemocracyAwakened = data.isDemocracyAwakened === true;
+            isSocialismSprouted = data.isSocialismSprouted === true;
+            isDemocracyDefeated = data.isDemocracyDefeated === true;
+            isSocialismDefeated = data.isSocialismDefeated === true;
+            hasHadDemocracy = data.hasHadDemocracy === true;
+            hasHadSocialism = data.hasHadSocialism === true;
+            isWorldUnified = data.isWorldUnified === true;
+            internationalAllianceId = Number.isInteger(data.internationalAllianceId)
+                ? data.internationalAllianceId : -1;
+            internationalVersion = Math.max(1, Math.floor(toFiniteNumber(data.internationalVersion, 1)));
+            hasShownInternationalModal = data.hasShownInternationalModal === true;
+            alliedNationsId = Number.isInteger(data.alliedNationsId) ? data.alliedNationsId : -1;
+            hasShownAlliedNationsModal = data.hasShownAlliedNationsModal === true;
+            isSpecialAlliancesEnabled = data.isSpecialAlliancesEnabled === true;
+            isEventModalEnabled = data.isEventModalEnabled === true;
+            isIslandDefenseEnabled = data.isIslandDefenseEnabled !== undefined
+                ? data.isIslandDefenseEnabled === true : true;
+            isIsolationismEnabled = data.isIsolationismEnabled !== undefined
+                ? data.isIsolationismEnabled === true : true;
             isFixedProperNamesEnabled = data.isFixedProperNamesEnabled === true;
             fixedProperNamePool = Array.isArray(data.fixedProperNamePool)
-                ? [...new Set(data.fixedProperNamePool.filter(name => typeof name === 'string' && name.length > 0))]
+                ? [...new Set(data.fixedProperNamePool
+                    .filter(name => typeof name === 'string' && name.length > 0)
+                    .map(name => name.slice(0, 200)))].slice(0, 10000)
                 : [];
-            frameCounter = Number.isFinite(data.frameCounter) ? data.frameCounter : 0;
+            frameCounter = toFiniteNumber(data.frameCounter, 0);
             simSpeed = Number.isFinite(data.simSpeed) ? Math.min(20, Math.max(1, data.simSpeed)) : 10;
-            
-            concertDuration = data.concertDuration !== undefined ? data.concertDuration : 0;
-            concertMembers = data.concertMembers || [];
-            partitionPacts = data.partitionPacts || [];
-            pactIdCounter = data.pactIdCounter || 0;
+
+            concertDuration = Math.max(0, toFiniteNumber(data.concertDuration, 0));
+            concertMembers = normalizeIdArray(data.concertMembers);
+            partitionPacts = loadedPacts;
+            pactIdCounter = nextIdAfter(partitionPacts, data.pactIdCounter);
+            selectedNationId = -1;
 
             if (isFixedProperNamesEnabled && fixedProperNamePool.length === 0) {
                 captureFixedProperNamePool();
             }
-            
+
             // Rehydrate
             nations.forEach(n => {
                 Object.setPrototypeOf(n, Nation.prototype);
-                n.tiles = Array.isArray(n.tiles) ? n.tiles : [];
-                n.cities = Array.isArray(n.cities) ? n.cities : [];
-                // 系譜を含まない新形式のセーブとの互換性を保つ。
-                n.history = Array.isArray(n.history) ? n.history : [];
-                n.relations = n.relations && typeof n.relations === 'object' ? n.relations : {};
-                n.atWarWith = Array.isArray(n.atWarWith) ? n.atWarWith : [];
-                n.allies = Array.isArray(n.allies) ? n.allies : [];
-                n.isIsolationist = n.isIsolationist === true;
-                n.isolationismManual = n.isolationismManual === true;
-                n.warStartedAt = n.warStartedAt || {};
-                n.defensiveWins = n.defensiveWins || {};
-                n.warContribution = n.warContribution || {};
-                n.isolationWarTargets = n.isolationWarTargets || {};
-                n.cities = n.cities.filter(c => c && typeof c === 'object');
                 n.cities.forEach(c => Object.setPrototypeOf(c, City.prototype));
-                if (!n.policyTree || !Array.isArray(n.policyTree.nodes)) {
-                    n.policyTree = generatePolicyTree(n);
-                }
+                sanitizePolicyTree(n);
             });
+            // GRACEFUL_US の国内政治処理は政党と大統領の存在を前提にするため、
+            // 欠けたセーブでは最低限の初期値を補う。
+            if (activeScenario === 'GRACEFUL_US' && nations[0] && !nations[0].isDead) {
+                if (!nations[0].parties || nations[0].parties.length === 0) {
+                    nations[0].generateParties();
+                }
+                if (!nations[0].president) {
+                    nations[0].president = {
+                        name: nations[0].leader,
+                        party: nations[0].parties[0] ? nations[0].parties[0].name : '',
+                        ideology: '',
+                        approval: 50,
+                        term: 1
+                    };
+                }
+            }
             alliances.forEach(a => {
                 Object.setPrototypeOf(a, Alliance.prototype);
-                a.members = Array.isArray(a.members) ? a.members : [];
-                a.history = Array.isArray(a.history) ? a.history : [];
                 a.updateCentroid();
             });
             organizations.forEach(o => {
-                if (!o || typeof o !== 'object') throw new Error('国際機関データが壊れています');
                 Object.setPrototypeOf(o, InternationalOrganization.prototype);
-                o.members = Array.isArray(o.members) ? o.members : [];
             });
             nations.forEach(n => n.updateCentroid());
-            
+
             updateContinents();
-            
+
             // Update UI
             document.getElementById('info-year').innerText = year;
             document.getElementById('top-ui-year').innerText = year;
@@ -9261,6 +9634,7 @@ function loadGame(file) {
             
             isPaused = true;
             mapDirty = true;
+            renderRevision++;
             
             log("ゲームをロードしました。", "log-info");
         } catch(err) {
