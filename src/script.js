@@ -5848,17 +5848,25 @@ function simulateTick() {
     }
 
     // 世界統一の達成イベントのチェック
-    if (!isWorldUnified && livingNations.length === 1) {
+    // 独立国が1国だけで、残り全部がその国の傀儡国なら、実質的な世界統一とみなす
+    const independentNations = livingNations.filter(n => !n.isPuppet);
+    const puppetNations = livingNations.filter(n => n.isPuppet);
+    if (!isWorldUnified && independentNations.length === 1
+        && puppetNations.every(n => n.masterId === independentNations[0].id)) {
         isWorldUnified = true;
-        const unifiedNation = livingNations[0];
+        const unifiedNation = independentNations[0];
         unifiedNation.addHistory("世界統一を達成");
         log(`歴史的偉業: 「${unifiedNation.name}」によって世界統一が達成されました！`, "log-peace");
         showEventModal({
             title: "世界統一の達成",
             category: "歴史的偉業",
             icon: "👑",
-            description: `「${unifiedNation.name}」が世界に存在するすべての国家を統合し、全陸地を統治下に収めました。長きにわたる戦乱と紛争の歴史は終わりを告げ、地球上に唯一無二の大帝国・統一秩序が誕生しました。`,
-            details: `達成年: 第${year}年 | 統一国家: ${unifiedNation.name}`,
+            description: puppetNations.length > 0
+                ? `「${unifiedNation.name}」が、傀儡国${puppetNations.length}国を従えて世界に存在するすべての国家をその統治下に収めました。長きにわたる戦乱と紛争の歴史は終わりを告げ、地球上に唯一無二の大帝国・統一秩序が誕生しました。`
+                : `「${unifiedNation.name}」が世界に存在するすべての国家を統合し、全陸地を統治下に収めました。長きにわたる戦乱と紛争の歴史は終わりを告げ、地球上に唯一無二の大帝国・統一秩序が誕生しました。`,
+            details: puppetNations.length > 0
+                ? `達成年: 第${year}年 | 統一国家: ${unifiedNation.name} | 傀儡国: ${puppetNations.length}国`
+                : `達成年: 第${year}年 | 統一国家: ${unifiedNation.name}`,
             themeColor: "#f1c40f",
             themeGlow: "rgba(241, 196, 15, 0.5)",
             themeBg: "rgba(241, 196, 15, 0.15)"
