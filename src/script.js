@@ -380,6 +380,10 @@ let fixedProperNamePool = [];
 // 地域セルごとの「その土地で使われていた国名」の記憶。
 // 同じ地域に後継国・再興国が生まれたとき、前身の名前や文化を引き継ぐために使う。
 let regionNameMemory = {};
+// 都市タイルごとの「その都市を押さえていた国」の記憶。
+// 同じ都市（特に旧首都）を押さえて生まれた国は、地域セルがずれていても
+// 前身の後継とみなして名前の継承を強めるために使う。
+let cityNameMemory = {};
 // 国名の継承度合い（0〜100%、ゲームルール設定のスライダー）。
 // 既定75%は従来（前身名そのまま60%）より強め。0%でほぼランダム命名、
 // 100%でほぼ必ず前身名かその派生名になる。既存国の名前は変えず、
@@ -559,6 +563,153 @@ function rememberRegionName(nation, tileIdx) {
             nationId: nation.id
         };
     });
+    // 都市ごとの所有国も記録する。首都（cities[0]）かどうかで重みが変わる。
+    // 都市が他国へ移っても、次にその国の記録が更新されるまでは旧所有国が残るため、
+    // 滅亡した前身国の旧首都を押さえた後継国を判定できる。
+    if (Array.isArray(nation.cities)) {
+        nation.cities.forEach((city, idx) => {
+            if (!city || !Number.isInteger(city.tileIdx)) return;
+            if (city.tileIdx < 0 || city.tileIdx >= width * height) return;
+            cityNameMemory[city.tileIdx] = {
+                baseName: nation.baseName,
+                cultureType: nation.cultureType === 'KANJI' ? 'KANJI' : 'ALPHABET',
+                year: year,
+                x: city.tileIdx % width, y: Math.floor(city.tileIdx / width),
+                nationId: nation.id,
+                cityName: typeof city.name === 'string' ? city.name : '',
+                isCapital: idx === 0
+            };
+        });
+    }
+}
+
+// 都市名から接尾辞（市・府・京など）を除いた固有名部分。
+function cityNamePrefix(cityName) {
+    if (typeof cityName !== 'string') return '';
+    return cityName.replace(/[市府京都港要塞町宿領]+$/, '');
+}
+
+// 都市に基づく前身判定。
+// 新国の首都タイル（tileIdx）が前身国の旧首都そのものなら最も強く、
+// 旧都市そのもの・近傍の旧首都／旧都市の順に弱くなる。あわせて、
+// 新国が既に押さえている都市・領土に前身国の都市が多く含まれるほど強める。
+// 地域セル判定と違いセル境界に縛られないため、セルがずれていても継承が働く。
+// 戻り値の score は 0〜1。生存国の都市は名前を奪わないので文化の参考だけに使う。
+function findCityPredecessor(nation, tileIdx, parent = null) {
+    const empty = { inherit: null, cultureHint: null, score: 0 };
+    if (!Number.isInteger(tileIdx) || tileIdx < 0 || !width) return empty;
+    const x = tileIdx % width, y = Math.floor(tileIdx / width);
+    const nearRadius = Math.max(3, regionCellSize() * 0.35);
+    const heldCityTiles = new Set(
+        (nation && Array.isArray(nation.cities) ? nation.cities : [])
+            .map(c => c && c.tileIdx).filter(t => Number.isInteger(t)));
+    const heldTiles = new Set(nation && Array.isArray(nation.tiles) ? nation.tiles : []);
+    // 候補国ごとに、都市との近さ・保有割合を集計する。
+    const candidates = new Map();
+    const considerCity = (entry) => {
+        if (!entry || !entry.baseName || !Number.isInteger(entry.tileIdx)) return;
+        if (nation && entry.nationId === nation.id) return;
+        if (parent && entry.nationId !== parent.id) return;
+        const cx = entry.tileIdx % width, cy = Math.floor(entry.tileIdx / width);
+        const dist = Math.hypot(cx - x, cy - y);
+        const held = heldCityTiles.has(entry.tileIdx) || heldTiles.has(entry.tileIdx);
+        if (dist > nearRadius && !held) return;
+        // 同じ都市そのものが最強。近傍は距離で減衰し、首都は都市より重い。
+        let proximity = 0;
+        if (dist === 0) proximity = entry.isCapital ? 1 : 0.8;
+        else if (dist <= nearRadius) {
+            const decay = 1 - dist / (nearRadius + 1);
+            proximity = (entry.isCapital ? 0.7 : 0.55) * decay;
+        }
+        if (held) proximity = Math.max(proximity, entry.isCapital ? 0.9 : 0.7);
+        const key = entry.nationId + '|' + entry.baseName;
+        let cand = candidates.get(key);
+        if (!cand) {
+            cand = {
+                baseName: entry.baseName,
+                cultureType: entry.cultureType === 'KANJI' ? 'KANJI' : 'ALPHABET',
+                year: entry.year ?? 0,
+                x: cx, y: cy,
+                nationId: entry.nationId,
+                cityName: entry.cityName || '',
+                isCapital: !!entry.isCapital,
+                proximity: 0, cityCount: 0, heldCount: 0, heldCapital: false
+            };
+            candidates.set(key, cand);
+        }
+        cand.cityCount++;
+        if (held) {
+            cand.heldCount++;
+            if (entry.isCapital) cand.heldCapital = true;
+        }
+        if (proximity > cand.proximity) {
+            cand.proximity = proximity;
+            cand.x = cx; cand.y = cy;
+            cand.cityName = entry.cityName || cand.cityName;
+            cand.isCapital = !!entry.isCapital;
+            cand.year = Math.max(cand.year, entry.year ?? 0);
+        }
+    };
+    // 記憶に残る旧都市と、現在各国が持つ都市の両方を見る。
+    Object.entries(cityNameMemory).forEach(([tile, entry]) => {
+        considerCity({ ...entry, tileIdx: parseInt(tile, 10) });
+    });
+    nations.forEach(owner => {
+        if (!owner || !owner.baseName || !Array.isArray(owner.cities)) return;
+        owner.cities.forEach((city, idx) => {
+            if (!city || !Number.isInteger(city.tileIdx)) return;
+            considerCity({
+                baseName: owner.baseName, cultureType: owner.cultureType,
+                year: year, nationId: owner.id,
+                cityName: city.name || '', isCapital: idx === 0, tileIdx: city.tileIdx
+            });
+        });
+    });
+    let best = null, bestScore = 0, cultureHint = null, hintScore = 0;
+    candidates.forEach(cand => {
+        // 前身国の都市をどれだけ押さえているかも加味する（首都保有は特に重い）。
+        const heldRatio = cand.cityCount > 0 ? cand.heldCount / cand.cityCount : 0;
+        let score = cand.proximity;
+        if (heldRatio > 0) score = Math.max(score, 0.45 + 0.45 * heldRatio);
+        if (cand.heldCapital) score = Math.max(score, 0.9);
+        // 首都名が前身の国名と連続している（例: ◯◯府）場合も後継らしさが増す。
+        const prefix = cityNamePrefix(cand.cityName);
+        if (prefix && (prefix === cand.baseName || cand.baseName.startsWith(prefix))) {
+            score = Math.min(1, score + 0.05);
+        }
+        cand.score = Math.min(1, score);
+        const holder = nations.find(n => n.id === cand.nationId);
+        const living = parent ? !parent.isDead : !!(holder && !holder.isDead);
+        if (living && !parent) {
+            if (cand.score > hintScore) { hintScore = cand.score; cultureHint = cand.cultureType; }
+            return;
+        }
+        if (cand.score > bestScore
+            || (cand.score === bestScore && best && cand.year > best.year)) {
+            best = cand; bestScore = cand.score;
+        }
+    });
+    if (!best) return { inherit: null, cultureHint: cultureHint, score: 0 };
+    return {
+        inherit: { ...best, living: parent ? !parent.isDead : false },
+        cultureHint: cultureHint,
+        score: bestScore
+    };
+}
+
+// 都市スコアで継承確率を押し上げる。スライダー0%では都市が一致しても
+// ほぼ継承せず、100%では同じ旧首都を押さえた国はほぼ必ず継承する。
+function cityBoostedRates(rates, cityScore) {
+    const t = rates.level / 100;
+    const boost = Math.max(0, Math.min(1, cityScore || 0)) * t;
+    const raise = (p, cap) => Math.min(cap, p + (1 - p) * boost);
+    return {
+        ...rates,
+        exact: raise(rates.exact, 0.99),
+        variant: raise(rates.variant, 0.99),
+        culture: raise(rates.culture, 0.99),
+        cultureHint: raise(rates.cultureHint, 0.95)
+    };
 }
 
 // 同じ地域（自セル＋隣接セル）にいた前身国を探す。
@@ -682,16 +833,29 @@ function generateLocationBaseName(nation, tileIdx, parent = null) {
     if (!Number.isInteger(tileIdx) || tileIdx < 0 || !width) return nation.generateBaseName();
 
     const regional = parent ? { inherit: null, cultureHint: null } : findRegionalPredecessor(tileIdx, nation.id);
-    const predecessor = parent
+    // 都市判定: 同じ旧首都・旧都市を押さえた国は前身の後継とみなす。
+    // 地域セルがずれていても働くため、都市スコアが高い前身は地域判定より優先する。
+    const city = findCityPredecessor(nation, tileIdx, parent);
+    let predecessor = parent
         ? { baseName: parent.baseName, cultureType: parent.cultureType, x: parent.centroid?.x, y: parent.centroid?.y, living: !parent.isDead }
         : (regional.inherit ? { ...regional.inherit, living: false } : null);
+    let cityScore = 0;
+    if (city.inherit) {
+        if (parent || !predecessor
+            || city.inherit.baseName === predecessor.baseName
+            || city.score >= 0.45) {
+            predecessor = { ...city.inherit };
+            cityScore = city.score;
+        }
+    }
+    const cultureHint = regional.cultureHint || city.cultureHint;
 
-    const rates = nameInheritanceRates();
+    const rates = cityBoostedRates(nameInheritanceRates(), cityScore);
     // 文化（漢字系/音節系）も土地の系統を引き継ぐ。
     if (predecessor && predecessor.cultureType && Math.random() < rates.culture) {
         nation.cultureType = predecessor.cultureType;
-    } else if (regional.cultureHint && Math.random() < rates.cultureHint) {
-        nation.cultureType = regional.cultureHint;
+    } else if (cultureHint && Math.random() < rates.cultureHint) {
+        nation.cultureType = cultureHint;
     }
 
     if (predecessor && predecessor.baseName) {
@@ -706,6 +870,16 @@ function generateLocationBaseName(nation, tileIdx, parent = null) {
             const variant = variantBaseName(predecessor.baseName, tileIdx,
                 predecessor.x, predecessor.y, nation.cultureType, nation.id);
             if (variant) return variant;
+        }
+        // 同じ都市を押さえた後継国は、その都市名を冠することもある。
+        // スライダー0%では起きず、度合いと都市スコアが高いほど起きやすい。
+        if (!predecessor.living && predecessor.cityName && cityScore > 0
+            && Math.random() < cityScore * (rates.level / 100)) {
+            const prefix = cityNamePrefix(predecessor.cityName);
+            if (prefix && prefix !== predecessor.baseName
+                && !isLivingBaseNameTaken(prefix, nation.id)) {
+                return prefix;
+            }
         }
     }
 
@@ -891,6 +1065,7 @@ function initGrid(size) {
     pactIdCounter = 0;
     fixedProperNamePool = [];
     regionNameMemory = {};
+    cityNameMemory = {};
     isDrawing = true;
     year = 1;
     renderRevision++;
@@ -6450,6 +6625,7 @@ function simulateTick() {
                 const newTile = potentialTiles[Math.floor(Math.random() * potentialTiles.length)];
                 const cityName = n.generateCityName();
                 n.cities.push(new City(cityName, newTile, n.id));
+                rememberRegionName(n, newTile);
                 if (isIsolationistNation(n)) n.stability = Math.min(100, n.stability + 1);
                 log(`${n.name}が新たな都市「${cityName}」を建設しました。`, "log-info");
             }
@@ -9732,6 +9908,7 @@ function saveGame() {
         isIslandDefenseEnabled, isIsolationismEnabled,
         isFixedProperNamesEnabled, fixedProperNamePool,
         regionNameMemory,
+        cityNameMemory,
         nameInheritanceLevel,
         frameCounter, simSpeed,
         concertDuration,
@@ -10125,6 +10302,25 @@ function loadGame(file) {
                         x: toFiniteNumber(entry.x, 0),
                         y: toFiniteNumber(entry.y, 0),
                         nationId: Number.isInteger(entry.nationId) ? entry.nationId : -1
+                    };
+                });
+            }
+            // 都市ごとの国名メモリ。旧セーブには無いので空で補う。
+            cityNameMemory = {};
+            if (data.cityNameMemory && typeof data.cityNameMemory === 'object'
+                && !Array.isArray(data.cityNameMemory)) {
+                Object.entries(data.cityNameMemory).slice(0, 4096).forEach(([key, entry]) => {
+                    if (!/^\d+$/.test(key) || !entry || typeof entry !== 'object') return;
+                    if (typeof entry.baseName !== 'string' || entry.baseName.length === 0) return;
+                    cityNameMemory[key] = {
+                        baseName: entry.baseName.slice(0, 200),
+                        cultureType: entry.cultureType === 'KANJI' ? 'KANJI' : 'ALPHABET',
+                        year: toFiniteNumber(entry.year, 0),
+                        x: toFiniteNumber(entry.x, 0),
+                        y: toFiniteNumber(entry.y, 0),
+                        nationId: Number.isInteger(entry.nationId) ? entry.nationId : -1,
+                        cityName: typeof entry.cityName === 'string' ? entry.cityName.slice(0, 200) : '',
+                        isCapital: entry.isCapital === true
                     };
                 });
             }
