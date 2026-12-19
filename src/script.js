@@ -377,6 +377,9 @@ let isIslandDefenseEnabled = true;
 let isIsolationismEnabled = true;
 let isFixedProperNamesEnabled = false;
 let fixedProperNamePool = [];
+// 地域セルごとの「その土地で使われていた国名」の記憶。
+// 同じ地域に後継国・再興国が生まれたとき、前身の名前や文化を引き継ぐために使う。
+let regionNameMemory = {};
 
 const CLIMATE_INFO = [
     { name: '海洋', color: '#173b59' },
@@ -476,6 +479,238 @@ function isCityNameTaken(name) {
         if (n.cities.some(c => c.name === name)) return true;
     }
     return false;
+}
+
+// ---- 立地に基づく国名の連続性 ----
+// 以前は国名が完全ランダムで、同じ土地に生まれた国同士に何の繋がりもなかった。
+// ここでは (1) 地域セルごとに前身国の名前・文化を記憶し、滅亡後に同じ地域へ
+// 生まれた国がその名前を引き継ぐ／派生名を名乗る、(2) 地域ごとに決まる
+// 「地域の語根」を名前へ混ぜて近隣国の音の系統を揃える、(3) 島・沿岸・山地・
+// 河川・気候・緯度といった立地を名前の語彙に反映する、の3点で連続性を高める。
+
+const NAME_SYLLABLES = ["アル", "バン", "シー", "ドル", "エル", "ファ", "ゴル", "ハン", "イル", "ジョ", "カ", "ロル", "ミ", "ノル", "パ", "ク", "ロ", "サ", "ティ", "ウル", "ヴァ", "キ", "ズ"];
+
+function isLivingBaseNameTaken(name, excludeId = -1) {
+    // 滅亡国の名前は再興国が引き継げるよう、重複判定は生存国だけに限る。
+    return nations.some(n => n.id !== excludeId && !n.isDead && n.baseName === name);
+}
+
+function regionCellSize() {
+    return Math.max(8, Math.round((width || 128) / 8));
+}
+
+function regionKeyForXY(x, y) {
+    const cell = regionCellSize();
+    return Math.floor(x / cell) + ',' + Math.floor(y / cell);
+}
+
+// その土地で使われていた名前を地域セルへ記録する（首都・都市のセル）。
+function rememberRegionName(nation, tileIdx) {
+    if (!nation || !nation.baseName || !width) return;
+    const tiles = [];
+    if (Number.isInteger(tileIdx) && tileIdx >= 0) tiles.push(tileIdx);
+    if (Array.isArray(nation.cities)) {
+        nation.cities.forEach(c => { if (Number.isInteger(c.tileIdx)) tiles.push(c.tileIdx); });
+    }
+    if (tiles.length === 0 && Array.isArray(nation.tiles) && nation.tiles.length > 0) {
+        tiles.push(nation.tiles[0]);
+    }
+    if (tiles.length === 0 && nation.centroid && (nation.centroid.x || nation.centroid.y)) {
+        tiles.push(Math.round(nation.centroid.y) * width + Math.round(nation.centroid.x));
+    }
+    tiles.forEach(t => {
+        if (t < 0 || t >= width * height) return;
+        const x = t % width, y = Math.floor(t / width);
+        regionNameMemory[regionKeyForXY(x, y)] = {
+            baseName: nation.baseName,
+            cultureType: nation.cultureType === 'KANJI' ? 'KANJI' : 'ALPHABET',
+            year: year,
+            x: x, y: y,
+            nationId: nation.id
+        };
+    });
+}
+
+// 同じ地域（自セル＋隣接セル）にいた前身国を探す。
+// 生存国の名前は奪わない（文化の系統だけ参考にする）。滅亡国の名前は継承候補。
+function findRegionalPredecessor(tileIdx, excludeId = -1) {
+    if (!Number.isInteger(tileIdx) || tileIdx < 0 || !width) return { inherit: null, cultureHint: null };
+    const x = tileIdx % width, y = Math.floor(tileIdx / width);
+    const cell = regionCellSize();
+    const cx = Math.floor(x / cell), cy = Math.floor(y / cell);
+    let best = null, bestDist = Infinity, cultureHint = null, hintDist = Infinity;
+    const consider = (entry) => {
+        if (!entry || !entry.baseName || entry.nationId === excludeId) return;
+        const dist = Math.hypot((entry.x ?? x) - x, (entry.y ?? y) - y);
+        const holder = nations.find(n => n.id === entry.nationId);
+        if (holder && !holder.isDead) {
+            if (dist < hintDist) { hintDist = dist; cultureHint = entry.cultureType; }
+            return;
+        }
+        // 近さ優先、同程度なら新しい前身を優先。
+        if (dist < bestDist - cell * 0.25 || (dist <= bestDist + cell * 0.25 && best && (entry.year ?? 0) > (best.year ?? 0))) {
+            best = entry; bestDist = dist;
+        }
+    };
+    for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+            consider(regionNameMemory[(cx + dx) + ',' + (cy + dy)]);
+        }
+    }
+    // 地域メモリに無い滅亡国も、重心が近ければ前身候補にする。
+    nations.forEach(n => {
+        if (!n.isDead || !n.baseName || n.id === excludeId) return;
+        if (!n.centroid || (!n.centroid.x && !n.centroid.y)) return;
+        if (Math.hypot(n.centroid.x - x, n.centroid.y - y) > cell * 1.8) return;
+        consider({ baseName: n.baseName, cultureType: n.cultureType, year: 0, x: n.centroid.x, y: n.centroid.y, nationId: n.id });
+    });
+    return { inherit: best, cultureHint: cultureHint };
+}
+
+// 地域セルごとに決まる語根。同じ地域の国名に共通の音・字が混ざり、系統が揃う。
+function regionalNameRoot(tileIdx, cultureType) {
+    const cell = regionCellSize();
+    const cx = Math.floor((tileIdx % width) / cell);
+    const cy = Math.floor(Math.floor(tileIdx / width) / cell);
+    let h = (cx * 374761393 + cy * 668265263) >>> 0;
+    h = ((h ^ (h >> 13)) * 1274126177) >>> 0;
+    if (cultureType === 'KANJI') return KANJI_CHARS[h % KANJI_CHARS.length];
+    return NAME_SYLLABLES[h % NAME_SYLLABLES.length];
+}
+
+// 立地（島・沿岸・山地・河川・気候・緯度）から名前の語彙候補を作る。
+function geographicNameParts(tileIdx) {
+    const x = tileIdx % width, y = Math.floor(tileIdx / width);
+    let water = 0, mountain = 0, river = 0, total = 0;
+    const waterDirs = { n: 0, s: 0, e: 0, w: 0 };
+    for (let dy = -5; dy <= 5; dy++) {
+        for (let dx = -5; dx <= 5; dx++) {
+            const nx = x + dx, ny = y + dy;
+            total++;
+            if (nx < 0 || nx >= width || ny < 0 || ny >= height || grid[ny * width + nx] === 0) {
+                water++;
+                if (dy < 0) waterDirs.n++;
+                if (dy > 0) waterDirs.s++;
+                if (dx > 0) waterDirs.e++;
+                if (dx < 0) waterDirs.w++;
+                continue;
+            }
+            const t = grid[ny * width + nx];
+            if (t === 2) mountain++;
+            else if (t === 3 || t === 4) river++;
+        }
+    }
+    const waterRatio = total > 0 ? water / total : 0;
+    const climate = climateGrid[tileIdx] ?? 3; // 1熱帯 2乾燥 3温帯 4寒帯 5極地 6高山
+    const latRatio = height > 1 ? y / (height - 1) : 0.5;
+    const kanji = [], syl = [];
+    // 四方に海がある土地は島、一方向だけなら沿岸として語彙を分ける。
+    const surroundedByWater = waterDirs.n > 0 && waterDirs.s > 0 && waterDirs.e > 0 && waterDirs.w > 0;
+    if (waterRatio >= 0.3 && surroundedByWater) { kanji.push('島', '海', '潮', '洋'); syl.push('マリ', 'シー', 'アイ', 'オー'); }
+    else if (waterRatio >= 0.1) { kanji.push('港', '浜', '岸', '海'); syl.push('ポル', 'マリ', 'シー'); }
+    if (mountain / Math.max(1, total) >= 0.12 || grid[tileIdx] === 2) { kanji.push('山', '岳', '峰', '岩'); syl.push('モン', 'アル', 'ロク'); }
+    if (river > 0) { kanji.push('河', '川', '湖'); syl.push('リバ', 'フル'); }
+    if (climate === 1) { kanji.push('翠', '夏', '陽'); syl.push('サン', 'トロ'); }
+    else if (climate === 2) { kanji.push('砂', '陽', '乾'); syl.push('サン', 'デュン'); }
+    else if (climate === 4) { kanji.push('雪', '霜'); syl.push('ノル', 'スノ'); }
+    else if (climate === 5) { kanji.push('氷', '雪', '極'); syl.push('ノル', 'アイ'); }
+    else if (climate === 6) { kanji.push('岳', '峰', '雲'); syl.push('モン'); }
+    else { kanji.push('緑', '森', '和'); syl.push('ヴェル', 'シル'); }
+    if (latRatio < 0.18 || latRatio > 0.82) { kanji.push('雪', '霜'); syl.push('ノル'); }
+    else if (latRatio > 0.38 && latRatio < 0.62) { kanji.push('陽', '夏'); syl.push('サン'); }
+    if (water === 0) { kanji.push('土', '田', '央'); syl.push('テラ', 'グラン'); }
+    return { kanji: kanji, syl: syl, waterRatio: waterRatio };
+}
+
+// 前身名からの派生名（東◯◯・新◯◯・ニュー◯◯・立地語＋◯◯ 等）。
+function variantBaseName(baseName, tileIdx, refX, refY, cultureType, excludeId = -1) {
+    if (!baseName) return null;
+    const geo = geographicNameParts(tileIdx);
+    const x = tileIdx % width, y = Math.floor(tileIdx / width);
+    const dx = x - (refX ?? x), dy = y - (refY ?? y);
+    const candidates = [];
+    if (cultureType === 'KANJI') {
+        const dir = Math.abs(dx) >= Math.abs(dy) ? (dx >= 0 ? '東' : '西') : (dy >= 0 ? '南' : '北');
+        candidates.push(dir + baseName, '新' + baseName,
+            baseName + geo.kanji[Math.floor(Math.random() * geo.kanji.length)],
+            '大' + baseName);
+    } else {
+        const dir = Math.abs(dx) >= Math.abs(dy) ? (dx >= 0 ? 'イー' : 'ウェ') : (dy >= 0 ? 'サウ' : 'ノル');
+        candidates.push(dir + baseName, 'ニュー' + baseName,
+            geo.syl[Math.floor(Math.random() * geo.syl.length)] + baseName,
+            baseName + geo.syl[Math.floor(Math.random() * geo.syl.length)]);
+    }
+    // 候補の順序を少し混ぜて、毎回同じ派生形にならないようにする。
+    candidates.sort(() => Math.random() - 0.5);
+    return candidates.find(name => name !== baseName && !isLivingBaseNameTaken(name, excludeId)) || null;
+}
+
+// 立地と前身を踏まえた基本名の生成。parent があれば分裂・独立の親国家。
+function generateLocationBaseName(nation, tileIdx, parent = null) {
+    const fixedName = getFixedProperName(nation.id);
+    if (fixedName) return fixedName;
+    if (!Number.isInteger(tileIdx) || tileIdx < 0 || !width) return nation.generateBaseName();
+
+    const regional = parent ? { inherit: null, cultureHint: null } : findRegionalPredecessor(tileIdx, nation.id);
+    const predecessor = parent
+        ? { baseName: parent.baseName, cultureType: parent.cultureType, x: parent.centroid?.x, y: parent.centroid?.y, living: !parent.isDead }
+        : (regional.inherit ? { ...regional.inherit, living: false } : null);
+
+    // 文化（漢字系/音節系）も土地の系統を引き継ぐ。
+    if (predecessor && predecessor.cultureType && Math.random() < 0.85) {
+        nation.cultureType = predecessor.cultureType;
+    } else if (regional.cultureHint && Math.random() < 0.7) {
+        nation.cultureType = regional.cultureHint;
+    }
+
+    if (predecessor && predecessor.baseName) {
+        // 滅亡した前身の名前は、そのまま再興国が名乗ることが多い。
+        if (!predecessor.living
+            && !isLivingBaseNameTaken(predecessor.baseName, nation.id)
+            && Math.random() < 0.6) {
+            return predecessor.baseName;
+        }
+        // 生存中の親から分かれた国や、再興でも名を変える場合は派生名にする。
+        if (Math.random() < 0.8) {
+            const variant = variantBaseName(predecessor.baseName, tileIdx,
+                predecessor.x, predecessor.y, nation.cultureType, nation.id);
+            if (variant) return variant;
+        }
+    }
+
+    // 前身がいない土地では、地域の語根＋立地の語彙で新しい名前を作る。
+    const geo = geographicNameParts(tileIdx);
+    const root = regionalNameRoot(tileIdx, nation.cultureType);
+    const pick = arr => arr[Math.floor(Math.random() * arr.length)];
+    for (let i = 0; i < 100; i++) {
+        let name;
+        if (nation.cultureType === 'KANJI') {
+            const g = pick(geo.kanji), r = pick(KANJI_CHARS);
+            const roll = Math.random();
+            name = roll < 0.35 ? g + root
+                : roll < 0.6 ? root + g
+                : roll < 0.8 ? g + r
+                : roll < 0.9 ? root + r
+                : g + root + r;
+        } else {
+            const g = pick(geo.syl), r = pick(NAME_SYLLABLES);
+            const roll = Math.random();
+            name = roll < 0.35 ? root + g
+                : roll < 0.6 ? g + root
+                : roll < 0.8 ? root + r
+                : roll < 0.9 ? g + r
+                : root + g + r;
+        }
+        if (!isLivingBaseNameTaken(name, nation.id)) return name;
+    }
+    return nation.generateBaseName();
+}
+
+// 分裂・独立・反乱で生まれる国へ、親の文化と系譜を引き継がせる。
+function inheritNameCulture(child, parent) {
+    if (!child || !parent) return;
+    if (parent.cultureType) child.cultureType = parent.cultureType;
+    child.parentName = parent.baseName || '';
 }
 
 /**
@@ -619,6 +854,7 @@ function initGrid(size) {
     partitionPacts = [];
     pactIdCounter = 0;
     fixedProperNamePool = [];
+    regionNameMemory = {};
     isDrawing = true;
     year = 1;
     renderRevision++;
@@ -2277,7 +2513,10 @@ class Nation {
         this.id = (id !== undefined) ? id : nationIdCounter++;
         this.color = `hsl(${Math.random()*360}, 70%, 50%)`;
         this.cultureType = Math.random() < 0.15 ? 'KANJI' : 'ALPHABET';
-        this.baseName = this.generateBaseName();
+        // 立地が分かっている建国では、その土地の前身・地形・地域の系統を名前に反映する。
+        this.baseName = (x !== undefined && y !== undefined)
+            ? generateLocationBaseName(this, y * width + x)
+            : this.generateBaseName();
         this.regimeNumber = 1;
         this.religion = RELIGIONS[Math.floor(Math.random() * RELIGIONS.length)];
         
@@ -2395,6 +2634,7 @@ class Nation {
             this.tiles = [tileIdx];
             // 初期都市（首都）の生成
             this.cities.push(new City(this.baseName + "府", tileIdx, this.id));
+            rememberRegionName(this, tileIdx);
             this.addHistory("建国 (Founded)");
         } else {
             this.tiles = [];
@@ -3209,6 +3449,8 @@ function spawnNations() {
         expandTerritoryInitial();
     }
 
+    // シナリオで改名された国も含め、最終的な国名を地域の記憶へ登録する。
+    nations.forEach(n => rememberRegionName(n));
     initializeIslandIsolationism();
 }
 
@@ -4935,11 +5177,15 @@ function grantIndependence(n, city) {
 
     const newNation = new Nation();
     inheritIsolationism(n, newNation);
-    newNation.baseName = n.baseName;
-    
-    // 都市名を冠した国名
+    inheritNameCulture(newNation, n);
+
+    // 都市名を冠した国名。基本名自体も都市名にしておき、後で体制名が
+    // 変わっても親国の名前に戻らない（土地に根ざした名前が続く）ようにする。
     const prefix = city.name.substring(0, city.name.length - 1); // "市"などを取る
-    let proposedName = prefix + (isDemocracyAwakened ? "共和国" : "王国");
+    newNation.baseName = isLivingBaseNameTaken(prefix, newNation.id)
+        ? (variantBaseName(prefix, city.tileIdx, n.centroid?.x, n.centroid?.y, newNation.cultureType, newNation.id) || prefix)
+        : prefix;
+    let proposedName = newNation.baseName + (isDemocracyAwakened ? "共和国" : "王国");
     
     // Ensure uniqueness
     if (isNationNameTaken(proposedName)) {
@@ -5012,6 +5258,7 @@ function grantIndependence(n, city) {
         n.relations[newNation.id] = 50;
         newNation.relations[n.id] = 50;
         
+        rememberRegionName(newNation, city.tileIdx);
         log(`平和的独立: ${n.name}から${city.name}が分離し、${newNation.name}として独立しました。`, "log-peace");
         n.addHistory(`独立承認: ${newNation.name}`);
         newNation.addHistory(`独立: ${n.name}から分離独立`);
@@ -5030,8 +5277,8 @@ function triggerCityRebellion(n, cities) {
     // 反乱軍の生成
     const rebel = new Nation();
     inheritIsolationism(n, rebel);
+    inheritNameCulture(rebel, n);
     rebel.baseName = n.baseName;
-    rebel.parentName = n.baseName;
     rebel.isRebel = true;
 
     // 反乱軍の政治体制
@@ -5182,6 +5429,7 @@ function triggerSuccessionCivilWar(n) {
     // Create the pretender nation
     const rebel = new Nation();
     inheritIsolationism(n, rebel);
+    inheritNameCulture(rebel, n);
     rebel.baseName = n.baseName;
     rebel.isRebel = false; // Claims to be legitimate
     
@@ -5353,6 +5601,7 @@ function triggerImperialCollapse(n) {
     centers.forEach((center, idx) => {
         const w = new Nation();
         inheritIsolationism(n, w);
+        inheritNameCulture(w, n);
         w.tech = n.tech;
         w.religion = n.religion;
         w.ecoIdeology = n.ecoIdeology;
@@ -5370,9 +5619,14 @@ function triggerImperialCollapse(n) {
             // Remove suffixes like 市, 府, etc
             const prefix = city.name.replace(/[市府京都港要塞]+$/, "");
             // 固有名詞固定化中は、分裂元の国名を継承する。
-            w.baseName = isFixedProperNamesEnabled ? n.baseName : prefix;
+            // それ以外は中心都市の名を冠し、重なれば親国名からの派生名にする。
+            w.baseName = isFixedProperNamesEnabled ? n.baseName
+                : (isLivingBaseNameTaken(prefix, w.id)
+                    ? (variantBaseName(n.baseName, center.tile, n.centroid?.x, n.centroid?.y, w.cultureType, w.id) || prefix)
+                    : prefix);
         } else {
-             w.baseName = isFixedProperNamesEnabled ? n.baseName : w.generateBaseName();
+             // 都市が無い中心では、親国名の派生名（東◯◯等）か立地由来の名前になる。
+             w.baseName = isFixedProperNamesEnabled ? n.baseName : generateLocationBaseName(w, center.tile, n);
         }
         w.updateName();
 
@@ -5392,6 +5646,7 @@ function triggerImperialCollapse(n) {
         
         warlords.push(w);
         nations.push(w);
+        rememberRegionName(w, center.tile);
     });
     
     // Clear parent cities list as they are reassigned
@@ -5457,6 +5712,7 @@ function triggerImperialCollapse(n) {
         w.addHistory(`建国: ${n.name}の崩壊により成立`);
     });
 
+    rememberRegionName(n);
     n.isDead = true;
     n.pop = 0;
     n.soldiers = 0;
@@ -6853,6 +7109,8 @@ function simulateTick() {
     // 滅亡判定
     nations.forEach(n => {
         if (!n.isDead && n.tiles.length === 0) {
+            // 滅亡国の名前を地域の記憶へ残し、同じ土地の後継国が引き継げるようにする。
+            rememberRegionName(n);
             n.isDead = true;
             log(`${n.name}が滅亡しました！`, "log-war");
             // 戦争状態解除
@@ -8090,14 +8348,17 @@ function concludePeace(n1, n2, type) {
                 for (let idx = 1; idx < maxPuppets; idx++) {
                     const newPuppet = new Nation();
                     inheritIsolationism(loser, newPuppet);
-                    
+                    inheritNameCulture(newPuppet, loser);
+
                     // 中心の都市名をもとに基本名を決定
                     const capCity = puppetCenters[idx];
                     newPuppet.baseName = isFixedProperNamesEnabled
                         ? loser.baseName
                         : capCity.name.replace(/府|市|領|国|共和国|王国|帝国/g, "");
-                    if (!newPuppet.baseName) {
-                        newPuppet.baseName = loser.baseName + "臨時";
+                    if (!newPuppet.baseName || isLivingBaseNameTaken(newPuppet.baseName, newPuppet.id)) {
+                        newPuppet.baseName = variantBaseName(loser.baseName, capCity.tileIdx,
+                            loser.centroid?.x, loser.centroid?.y, newPuppet.cultureType, newPuppet.id)
+                            || (loser.baseName + "臨時");
                     }
                     
                     let newH = Math.floor(Math.random() * 360);
@@ -8138,7 +8399,8 @@ function concludePeace(n1, n2, type) {
                     newPuppet.updateCentroid();
 
                     nations.push(newPuppet);
-                    
+                    rememberRegionName(newPuppet, capCity.tileIdx);
+
                     newPuppet.addHistory(`建国: ${winner.name}の傀儡国として独立`);
                     log(`分割傀儡化: 新たな傀儡国「${newPuppet.name}」が${winner.name}の保護下で建国されました。`, "log-war");
                 }
@@ -9416,6 +9678,7 @@ function saveGame() {
         isSpecialAlliancesEnabled, isEventModalEnabled,
         isIslandDefenseEnabled, isIsolationismEnabled,
         isFixedProperNamesEnabled, fixedProperNamePool,
+        regionNameMemory,
         frameCounter, simSpeed,
         concertDuration,
         concertMembers,
@@ -9794,6 +10057,23 @@ function loadGame(file) {
                     .filter(name => typeof name === 'string' && name.length > 0)
                     .map(name => name.slice(0, 200)))].slice(0, 10000)
                 : [];
+            // 地域ごとの国名メモリ。旧セーブには無いので空で補う。
+            regionNameMemory = {};
+            if (data.regionNameMemory && typeof data.regionNameMemory === 'object'
+                && !Array.isArray(data.regionNameMemory)) {
+                Object.entries(data.regionNameMemory).slice(0, 512).forEach(([key, entry]) => {
+                    if (!/^-?\d+,-?\d+$/.test(key) || !entry || typeof entry !== 'object') return;
+                    if (typeof entry.baseName !== 'string' || entry.baseName.length === 0) return;
+                    regionNameMemory[key] = {
+                        baseName: entry.baseName.slice(0, 200),
+                        cultureType: entry.cultureType === 'KANJI' ? 'KANJI' : 'ALPHABET',
+                        year: toFiniteNumber(entry.year, 0),
+                        x: toFiniteNumber(entry.x, 0),
+                        y: toFiniteNumber(entry.y, 0),
+                        nationId: Number.isInteger(entry.nationId) ? entry.nationId : -1
+                    };
+                });
+            }
             frameCounter = toFiniteNumber(data.frameCounter, 0);
             simSpeed = Number.isFinite(data.simSpeed) ? Math.min(20, Math.max(1, data.simSpeed)) : 10;
 
