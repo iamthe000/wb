@@ -380,6 +380,12 @@ let fixedProperNamePool = [];
 // 地域セルごとの「その土地で使われていた国名」の記憶。
 // 同じ地域に後継国・再興国が生まれたとき、前身の名前や文化を引き継ぐために使う。
 let regionNameMemory = {};
+// 国名の継承度合い（0〜100%、ゲームルール設定のスライダー）。
+// 既定75%は従来（前身名そのまま60%）より強め。0%でほぼランダム命名、
+// 100%でほぼ必ず前身名かその派生名になる。既存国の名前は変えず、
+// 設定変更後に生まれる国から効く。
+const DEFAULT_NAME_INHERITANCE_LEVEL = 75;
+let nameInheritanceLevel = DEFAULT_NAME_INHERITANCE_LEVEL;
 
 const CLIMATE_INFO = [
     { name: '海洋', color: '#173b59' },
@@ -487,6 +493,30 @@ function isCityNameTaken(name) {
 // 生まれた国がその名前を引き継ぐ／派生名を名乗る、(2) 地域ごとに決まる
 // 「地域の語根」を名前へ混ぜて近隣国の音の系統を揃える、(3) 島・沿岸・山地・
 // 河川・気候・緯度といった立地を名前の語彙に反映する、の3点で連続性を高める。
+
+// 継承度合いスライダー値から、各継承確率への対応を一か所で決める。
+// exact: 滅亡した前身名をそのまま名乗る確率（スライダー値そのもの、上限95%）
+// variant: そのまま名乗らなかった／生存中の親から分かれた場合に派生名になる確率
+// culture / cultureHint: 文化（漢字系/音節系）の系統を引き継ぐ確率
+// location: 前身がいない土地で、地域語根＋立地語彙の名前を作る確率
+//   （外れた場合は従来のランダム命名。80%以上では常に立地由来になる）
+function clampNameInheritanceLevel(value) {
+    return Number.isFinite(value)
+        ? Math.min(100, Math.max(0, Math.round(value)))
+        : DEFAULT_NAME_INHERITANCE_LEVEL;
+}
+
+function nameInheritanceRates(level = nameInheritanceLevel) {
+    const t = clampNameInheritanceLevel(level) / 100;
+    return {
+        level: clampNameInheritanceLevel(level),
+        exact: Math.min(0.95, t),
+        variant: 0.98 * Math.sqrt(t),
+        culture: Math.min(0.99, Math.sqrt(t)),
+        cultureHint: 0.85 * Math.sqrt(t),
+        location: Math.min(1, 1.25 * t)
+    };
+}
 
 const NAME_SYLLABLES = ["アル", "バン", "シー", "ドル", "エル", "ファ", "ゴル", "ハン", "イル", "ジョ", "カ", "ロル", "ミ", "ノル", "パ", "ク", "ロ", "サ", "ティ", "ウル", "ヴァ", "キ", "ズ"];
 
@@ -656,10 +686,11 @@ function generateLocationBaseName(nation, tileIdx, parent = null) {
         ? { baseName: parent.baseName, cultureType: parent.cultureType, x: parent.centroid?.x, y: parent.centroid?.y, living: !parent.isDead }
         : (regional.inherit ? { ...regional.inherit, living: false } : null);
 
+    const rates = nameInheritanceRates();
     // 文化（漢字系/音節系）も土地の系統を引き継ぐ。
-    if (predecessor && predecessor.cultureType && Math.random() < 0.85) {
+    if (predecessor && predecessor.cultureType && Math.random() < rates.culture) {
         nation.cultureType = predecessor.cultureType;
-    } else if (regional.cultureHint && Math.random() < 0.7) {
+    } else if (regional.cultureHint && Math.random() < rates.cultureHint) {
         nation.cultureType = regional.cultureHint;
     }
 
@@ -667,11 +698,11 @@ function generateLocationBaseName(nation, tileIdx, parent = null) {
         // 滅亡した前身の名前は、そのまま再興国が名乗ることが多い。
         if (!predecessor.living
             && !isLivingBaseNameTaken(predecessor.baseName, nation.id)
-            && Math.random() < 0.6) {
+            && Math.random() < rates.exact) {
             return predecessor.baseName;
         }
         // 生存中の親から分かれた国や、再興でも名を変える場合は派生名にする。
-        if (Math.random() < 0.8) {
+        if (Math.random() < rates.variant) {
             const variant = variantBaseName(predecessor.baseName, tileIdx,
                 predecessor.x, predecessor.y, nation.cultureType, nation.id);
             if (variant) return variant;
@@ -679,6 +710,8 @@ function generateLocationBaseName(nation, tileIdx, parent = null) {
     }
 
     // 前身がいない土地では、地域の語根＋立地の語彙で新しい名前を作る。
+    // 継承度合いが低いときは、一定割合で従来のランダム命名に戻る。
+    if (Math.random() >= rates.location) return nation.generateBaseName();
     const geo = geographicNameParts(tileIdx);
     const root = regionalNameRoot(tileIdx, nation.cultureType);
     const pick = arr => arr[Math.floor(Math.random() * arr.length)];
@@ -709,7 +742,10 @@ function generateLocationBaseName(nation, tileIdx, parent = null) {
 // 分裂・独立・反乱で生まれる国へ、親の文化と系譜を引き継がせる。
 function inheritNameCulture(child, parent) {
     if (!child || !parent) return;
-    if (parent.cultureType) child.cultureType = parent.cultureType;
+    // 文化の系統も継承度合いに連動させる（0%では親と無関係に決まる）。
+    if (parent.cultureType && Math.random() < nameInheritanceRates().culture) {
+        child.cultureType = parent.cultureType;
+    }
     child.parentName = parent.baseName || '';
 }
 
@@ -1438,6 +1474,14 @@ function setupInput() {
         });
     }
 
+    const nameInheritanceSlider = document.getElementById('name-inheritance-level');
+    if (nameInheritanceSlider) {
+        nameInheritanceSlider.addEventListener('input', (e) => {
+            nameInheritanceLevel = clampNameInheritanceLevel(parseInt(e.target.value, 10));
+            updateGameRulesUI();
+        });
+    }
+
     // Map zoom & pan controls clicks
     function zoomToCenter(factor) {
         const newZoom = clamp(zoomLevel * factor, 0.5, 10.0);
@@ -1491,6 +1535,15 @@ function updateGameRulesUI() {
     if (btnFixedProperNames) {
         btnFixedProperNames.innerText = isFixedProperNamesEnabled ? 'オン' : 'オフ';
         btnFixedProperNames.style.background = isFixedProperNamesEnabled ? '#27ae60' : '#c0392b';
+    }
+
+    const nameInheritanceSlider = document.getElementById('name-inheritance-level');
+    if (nameInheritanceSlider) {
+        nameInheritanceSlider.value = nameInheritanceLevel;
+    }
+    const nameInheritanceValue = document.getElementById('name-inheritance-value');
+    if (nameInheritanceValue) {
+        nameInheritanceValue.innerText = nameInheritanceLevel + '%';
     }
 }
 
@@ -9679,6 +9732,7 @@ function saveGame() {
         isIslandDefenseEnabled, isIsolationismEnabled,
         isFixedProperNamesEnabled, fixedProperNamePool,
         regionNameMemory,
+        nameInheritanceLevel,
         frameCounter, simSpeed,
         concertDuration,
         concertMembers,
@@ -10074,6 +10128,8 @@ function loadGame(file) {
                     };
                 });
             }
+            // 国名の継承度合い。旧セーブには無いので既定値で補う。
+            nameInheritanceLevel = clampNameInheritanceLevel(data.nameInheritanceLevel);
             frameCounter = toFiniteNumber(data.frameCounter, 0);
             simSpeed = Number.isFinite(data.simSpeed) ? Math.min(20, Math.max(1, data.simSpeed)) : 10;
 
