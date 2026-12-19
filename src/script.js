@@ -705,7 +705,7 @@ function findCityPredecessor(nation, tileIdx, parent = null) {
         const holder = nations.find(n => n.id === cand.nationId);
         const living = parent ? !parent.isDead : !!(holder && !holder.isDead);
         if (living && !parent) {
-            if (cand.score > hintScore) { hintScore = cand.score; cultureHint = cand.cultureType; }
+            if (cand.score >= 0.15 && cand.score > hintScore) { hintScore = cand.score; cultureHint = cand.cultureType; }
             return;
         }
         if (cand.score > bestScore
@@ -774,7 +774,7 @@ function findRegionalPredecessor(tileIdx, excludeId = -1) {
         const weighted = score * weight;
         const holder = nations.find(n => n.id === entry.nationId);
         if (holder && !holder.isDead) {
-            if (weighted > hintScore) { hintScore = weighted; cultureHint = entry.cultureType; }
+            if (weighted >= 0.15 && weighted > hintScore) { hintScore = weighted; cultureHint = entry.cultureType; }
             return;
         }
         // スコア優先、同程度なら新しい前身を優先。
@@ -907,7 +907,8 @@ function variantBaseName(baseName, tileIdx, refX, refY, cultureType, excludeId =
     }
     // 候補の順序を少し混ぜて、毎回同じ派生形にならないようにする。
     candidates.sort(() => Math.random() - 0.5);
-    return candidates.find(name => name !== baseName && !isLivingBaseNameTaken(name, excludeId)) || null;
+    // 派生名が無関係な滅亡国の名前と偶然一致しないよう、過去の全国家と照合する。
+    return candidates.find(name => name !== baseName && !isBaseNameTaken(name, excludeId)) || null;
 }
 
 // 立地と前身を踏まえた基本名の生成。parent があれば分裂・独立の親国家。
@@ -939,6 +940,18 @@ function generateLocationBaseName(nation, tileIdx, parent = null) {
     const cultureHint = regional.cultureHint || city.cultureHint;
 
     const rates = inheritanceBoostedRates(nameInheritanceRates(), Math.max(cityScore, placeScore));
+    // 親国から分かれた国ではなく、土地の記憶から前身を引いた場合は、
+    // その土地との結びつき（スコア）が弱いほど継承率を落とす。
+    // 以前は探索半径（地図幅の20%）内に滅亡国が1つでもいれば、遠くても
+    // ほぼ満額でその名前を継承してしまい、無関係な他国の名前を名乗る
+    // 新政府が多かった。同じ土地・同じ旧首都（スコア0.7以上）では従来通り
+    // 重く継承し、スコア0.15以下では継承しない。
+    if (!parent && predecessor) {
+        const placeFactor = Math.max(0, Math.min(1, (placeScore - 0.15) / 0.55));
+        rates.exact *= placeFactor;
+        rates.variant *= placeFactor;
+        rates.culture *= placeFactor;
+    }
     // 文化（漢字系/音節系）も土地の系統を引き継ぐ。
     if (predecessor && predecessor.cultureType && Math.random() < rates.culture) {
         nation.cultureType = predecessor.cultureType;
@@ -961,7 +974,7 @@ function generateLocationBaseName(nation, tileIdx, parent = null) {
         }
         // 同じ都市を押さえた後継国は、その都市名を冠することもある。
         // スライダー0%では起きず、度合いと都市スコアが高いほど起きやすい。
-        if (!predecessor.living && predecessor.cityName && cityScore > 0
+        if (!predecessor.living && predecessor.cityName && cityScore >= 0.45
             && Math.random() < cityScore * (rates.level / 100)) {
             const prefix = cityNamePrefix(predecessor.cityName);
             if (prefix && prefix !== predecessor.baseName
@@ -996,7 +1009,8 @@ function generateLocationBaseName(nation, tileIdx, parent = null) {
                 : roll < 0.9 ? g + r
                 : root + g + r;
         }
-        if (!isLivingBaseNameTaken(name, nation.id)) return name;
+        // 新規命名が無関係な滅亡国の名前と偶然一致しないよう過去の全国家と照合する。
+        if (!isBaseNameTaken(name, nation.id)) return name;
     }
     return nation.generateBaseName();
 }
