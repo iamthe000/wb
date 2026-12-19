@@ -377,18 +377,19 @@ let isIslandDefenseEnabled = true;
 let isIsolationismEnabled = true;
 let isFixedProperNamesEnabled = false;
 let fixedProperNamePool = [];
-// 地域セルごとの「その土地で使われていた国名」の記憶。
-// 同じ地域に後継国・再興国が生まれたとき、前身の名前や文化を引き継ぐために使う。
+// 細かい地域セル（地図幅の1/32）ごとの「その土地で使われていた国名」の記憶。
+// 1セルに複数の前身国を残し、距離・大陸・気候で重み付けして解釈する。
+// 同じ土地に後継国・再興国が生まれたとき、前身の名前や文化を引き継ぐために使う。
 let regionNameMemory = {};
 // 都市タイルごとの「その都市を押さえていた国」の記憶。
 // 同じ都市（特に旧首都）を押さえて生まれた国は、地域セルがずれていても
 // 前身の後継とみなして名前の継承を強めるために使う。
 let cityNameMemory = {};
 // 国名の継承度合い（0〜100%、ゲームルール設定のスライダー）。
-// 既定75%は従来（前身名そのまま60%）より強め。0%でほぼランダム命名、
+// 既定85%で、率への対応も以前より強めにしてある。0%でほぼランダム命名、
 // 100%でほぼ必ず前身名かその派生名になる。既存国の名前は変えず、
 // 設定変更後に生まれる国から効く。
-const DEFAULT_NAME_INHERITANCE_LEVEL = 75;
+const DEFAULT_NAME_INHERITANCE_LEVEL = 85;
 let nameInheritanceLevel = DEFAULT_NAME_INHERITANCE_LEVEL;
 
 const CLIMATE_INFO = [
@@ -493,17 +494,20 @@ function isCityNameTaken(name) {
 
 // ---- 立地に基づく国名の連続性 ----
 // 以前は国名が完全ランダムで、同じ土地に生まれた国同士に何の繋がりもなかった。
-// ここでは (1) 地域セルごとに前身国の名前・文化を記憶し、滅亡後に同じ地域へ
-// 生まれた国がその名前を引き継ぐ／派生名を名乗る、(2) 地域ごとに決まる
-// 「地域の語根」を名前へ混ぜて近隣国の音の系統を揃える、(3) 島・沿岸・山地・
-// 河川・気候・緯度といった立地を名前の語彙に反映する、の3点で連続性を高める。
+// ここでは (1) 細かい地域セル（32×32相当）ごとに複数の前身国の名前・文化を
+// 記憶し、距離減衰・大陸（海を挟むか）・気候で重み付けして、滅亡後に同じ土地へ
+// 生まれた国がその名前を引き継ぐ／派生名を名乗る、(2) 細セルごとに決まる
+// 「地域の語根」を近傍セルと距離で混ぜて、近隣国の音の系統を滑らかに揃える、
+// (3) 島・沿岸・山地・河川・気候・緯度といった立地を名前の語彙に反映する、
+// の3点で連続性を高める。都市判定（旧首都・旧都市）とも組み合わせる。
 
 // 継承度合いスライダー値から、各継承確率への対応を一か所で決める。
-// exact: 滅亡した前身名をそのまま名乗る確率（スライダー値そのもの、上限95%）
+// 以前より同じスライダー値でも重く効く対応にしてある（既定も75→85%）。
+// exact: 滅亡した前身名をそのまま名乗る確率（既定85%で約89%、上限97%）
 // variant: そのまま名乗らなかった／生存中の親から分かれた場合に派生名になる確率
 // culture / cultureHint: 文化（漢字系/音節系）の系統を引き継ぐ確率
 // location: 前身がいない土地で、地域語根＋立地語彙の名前を作る確率
-//   （外れた場合は従来のランダム命名。80%以上では常に立地由来になる）
+//   （外れた場合は従来のランダム命名。63%以上では常に立地由来になる）
 function clampNameInheritanceLevel(value) {
     return Number.isFinite(value)
         ? Math.min(100, Math.max(0, Math.round(value)))
@@ -514,11 +518,11 @@ function nameInheritanceRates(level = nameInheritanceLevel) {
     const t = clampNameInheritanceLevel(level) / 100;
     return {
         level: clampNameInheritanceLevel(level),
-        exact: Math.min(0.95, t),
-        variant: 0.98 * Math.sqrt(t),
-        culture: Math.min(0.99, Math.sqrt(t)),
-        cultureHint: 0.85 * Math.sqrt(t),
-        location: Math.min(1, 1.25 * t)
+        exact: Math.min(0.97, Math.pow(t, 0.75)),
+        variant: Math.min(0.995, 1.02 * Math.sqrt(t)),
+        culture: Math.min(0.995, Math.pow(t, 0.4)),
+        cultureHint: 0.95 * Math.sqrt(t),
+        location: Math.min(1, 1.6 * t)
     };
 }
 
@@ -529,8 +533,16 @@ function isLivingBaseNameTaken(name, excludeId = -1) {
     return nations.some(n => n.id !== excludeId && !n.isDead && n.baseName === name);
 }
 
+// 地域メモリの細セル。以前は地図を8×8に分けていたが、32×32相当まで細かくし、
+// 同じ大地域の中でも土地ごとに前身を区別できるようにする。
 function regionCellSize() {
-    return Math.max(8, Math.round((width || 128) / 8));
+    return Math.max(2, Math.round((width || 128) / 32));
+}
+
+// 前身候補を探す半径（タイル）。細セル化で届く範囲まで狭くならないよう、
+// 探索範囲は従来の大セル（幅/8）の3セル分程度を保ち、順位付けだけを細かくする。
+function regionSearchRadius() {
+    return Math.max(10, Math.round((width || 128) / 5));
 }
 
 function regionKeyForXY(x, y) {
@@ -555,13 +567,25 @@ function rememberRegionName(nation, tileIdx) {
     tiles.forEach(t => {
         if (t < 0 || t >= width * height) return;
         const x = t % width, y = Math.floor(t / width);
-        regionNameMemory[regionKeyForXY(x, y)] = {
+        const key = regionKeyForXY(x, y);
+        const entry = {
             baseName: nation.baseName,
             cultureType: nation.cultureType === 'KANJI' ? 'KANJI' : 'ALPHABET',
             year: year,
             x: x, y: y,
-            nationId: nation.id
+            nationId: nation.id,
+            // 海を挟んだ土地と混同しないよう大陸IDと気候も残す。
+            continent: Number.isInteger(continentMap[t]) ? continentMap[t] : -1,
+            climate: Number.isInteger(climateGrid[t]) ? climateGrid[t] : 3
         };
+        // 1つの細セルに複数の前身国を残す（新しい順、最大4国）。
+        // 以前は最後に記録した国で上書きされ、重なっていた前身が消えていた。
+        const existing = Array.isArray(regionNameMemory[key])
+            ? regionNameMemory[key]
+            : (regionNameMemory[key] ? [regionNameMemory[key]] : []);
+        regionNameMemory[key] = [entry,
+            ...existing.filter(e => e && e.nationId !== nation.id && e.baseName !== nation.baseName)
+        ].slice(0, 4);
     });
     // 都市ごとの所有国も記録する。首都（cities[0]）かどうかで重みが変わる。
     // 都市が他国へ移っても、次にその国の記録が更新されるまでは旧所有国が残るため、
@@ -599,7 +623,7 @@ function findCityPredecessor(nation, tileIdx, parent = null) {
     const empty = { inherit: null, cultureHint: null, score: 0 };
     if (!Number.isInteger(tileIdx) || tileIdx < 0 || !width) return empty;
     const x = tileIdx % width, y = Math.floor(tileIdx / width);
-    const nearRadius = Math.max(3, regionCellSize() * 0.35);
+    const nearRadius = Math.max(3, (width || 128) / 23);
     const heldCityTiles = new Set(
         (nation && Array.isArray(nation.cities) ? nation.cities : [])
             .map(c => c && c.tileIdx).filter(t => Number.isInteger(t)));
@@ -697,66 +721,122 @@ function findCityPredecessor(nation, tileIdx, parent = null) {
     };
 }
 
-// 都市スコアで継承確率を押し上げる。スライダー0%では都市が一致しても
-// ほぼ継承せず、100%では同じ旧首都を押さえた国はほぼ必ず継承する。
-function cityBoostedRates(rates, cityScore) {
+// 都市スコア・地域スコアで継承確率を押し上げる。スライダー0%では土地が
+// 一致してもほぼ継承せず、100%では同じ土地の後継国はほぼ必ず継承する。
+function inheritanceBoostedRates(rates, score) {
     const t = rates.level / 100;
-    const boost = Math.max(0, Math.min(1, cityScore || 0)) * t;
+    const boost = Math.max(0, Math.min(1, score || 0)) * t;
     const raise = (p, cap) => Math.min(cap, p + (1 - p) * boost);
     return {
         ...rates,
         exact: raise(rates.exact, 0.99),
-        variant: raise(rates.variant, 0.99),
-        culture: raise(rates.culture, 0.99),
-        cultureHint: raise(rates.cultureHint, 0.95)
+        variant: raise(rates.variant, 0.995),
+        culture: raise(rates.culture, 0.995),
+        cultureHint: raise(rates.cultureHint, 0.97)
     };
 }
 
-// 同じ地域（自セル＋隣接セル）にいた前身国を探す。
+// 近くの土地にいた前身国を探す。細セル（32×32相当）のメモリを探索半径まで
+// 見て、距離減衰・大陸（海を挟むか）・気候・新しさでスコア付けする。
 // 生存国の名前は奪わない（文化の系統だけ参考にする）。滅亡国の名前は継承候補。
+// 戻り値の score は 0〜1 で、同じ土地・同じ大陸ほど1に近い。
+function regionalPredecessorScore(entry, x, y, tileIdx) {
+    const dist = Math.hypot((entry.x ?? x) - x, (entry.y ?? y) - y);
+    const scale = Math.max(6, (width || 128) / 10);
+    let score = Math.exp(-(dist * dist) / (scale * scale));
+    const hereContinent = Number.isInteger(continentMap[tileIdx]) ? continentMap[tileIdx] : -1;
+    const thereContinent = Number.isInteger(entry.continent) ? entry.continent : -1;
+    if (hereContinent !== -1 && thereContinent !== -1) {
+        // 海を挟んだ前身は、近くても別地域として弱く扱う。
+        score *= hereContinent === thereContinent ? 1 : 0.2;
+    } else {
+        score *= 0.85;
+    }
+    const hereClimate = Number.isInteger(climateGrid[tileIdx]) ? climateGrid[tileIdx] : 3;
+    if (Number.isInteger(entry.climate)) {
+        score *= entry.climate === hereClimate ? 1.05 : 0.92;
+    }
+    return { score: Math.min(1, score), dist: dist };
+}
+
 function findRegionalPredecessor(tileIdx, excludeId = -1) {
-    if (!Number.isInteger(tileIdx) || tileIdx < 0 || !width) return { inherit: null, cultureHint: null };
+    if (!Number.isInteger(tileIdx) || tileIdx < 0 || !width) return { inherit: null, cultureHint: null, score: 0 };
     const x = tileIdx % width, y = Math.floor(tileIdx / width);
     const cell = regionCellSize();
+    const radius = regionSearchRadius();
     const cx = Math.floor(x / cell), cy = Math.floor(y / cell);
-    let best = null, bestDist = Infinity, cultureHint = null, hintDist = Infinity;
-    const consider = (entry) => {
+    const cellRadius = Math.ceil(radius / cell);
+    let best = null, bestScore = 0, cultureHint = null, hintScore = 0;
+    const consider = (entry, weight = 1) => {
         if (!entry || !entry.baseName || entry.nationId === excludeId) return;
-        const dist = Math.hypot((entry.x ?? x) - x, (entry.y ?? y) - y);
+        const { score, dist } = regionalPredecessorScore(entry, x, y, tileIdx);
+        if (dist > radius) return;
+        const weighted = score * weight;
         const holder = nations.find(n => n.id === entry.nationId);
         if (holder && !holder.isDead) {
-            if (dist < hintDist) { hintDist = dist; cultureHint = entry.cultureType; }
+            if (weighted > hintScore) { hintScore = weighted; cultureHint = entry.cultureType; }
             return;
         }
-        // 近さ優先、同程度なら新しい前身を優先。
-        if (dist < bestDist - cell * 0.25 || (dist <= bestDist + cell * 0.25 && best && (entry.year ?? 0) > (best.year ?? 0))) {
-            best = entry; bestDist = dist;
+        // スコア優先、同程度なら新しい前身を優先。
+        if (weighted > bestScore + 0.02
+            || (weighted >= bestScore - 0.02 && best && (entry.year ?? 0) > (best.year ?? 0))) {
+            best = entry; bestScore = Math.max(bestScore, weighted);
         }
     };
-    for (let dy = -1; dy <= 1; dy++) {
-        for (let dx = -1; dx <= 1; dx++) {
-            consider(regionNameMemory[(cx + dx) + ',' + (cy + dy)]);
+    for (let dy = -cellRadius; dy <= cellRadius; dy++) {
+        for (let dx = -cellRadius; dx <= cellRadius; dx++) {
+            const stored = regionNameMemory[(cx + dx) + ',' + (cy + dy)];
+            if (!stored) continue;
+            // 旧形式（単一オブジェクト）も読めるようにする。
+            (Array.isArray(stored) ? stored : [stored]).forEach(entry => consider(entry));
         }
     }
-    // 地域メモリに無い滅亡国も、重心が近ければ前身候補にする。
+    // 地域メモリに無い滅亡国も、重心が近ければ前身候補にする（重みは少し下げる）。
     nations.forEach(n => {
         if (!n.isDead || !n.baseName || n.id === excludeId) return;
         if (!n.centroid || (!n.centroid.x && !n.centroid.y)) return;
-        if (Math.hypot(n.centroid.x - x, n.centroid.y - y) > cell * 1.8) return;
-        consider({ baseName: n.baseName, cultureType: n.cultureType, year: 0, x: n.centroid.x, y: n.centroid.y, nationId: n.id });
+        const tile = Math.round(n.centroid.y) * width + Math.round(n.centroid.x);
+        consider({
+            baseName: n.baseName, cultureType: n.cultureType, year: 0,
+            x: n.centroid.x, y: n.centroid.y, nationId: n.id,
+            continent: Number.isInteger(continentMap[tile]) ? continentMap[tile] : -1,
+            climate: Number.isInteger(climateGrid[tile]) ? climateGrid[tile] : 3
+        }, 0.7);
     });
-    return { inherit: best, cultureHint: cultureHint };
+    return { inherit: best, cultureHint: cultureHint, score: best ? bestScore : 0 };
 }
 
-// 地域セルごとに決まる語根。同じ地域の国名に共通の音・字が混ざり、系統が揃う。
-function regionalNameRoot(tileIdx, cultureType) {
-    const cell = regionCellSize();
-    const cx = Math.floor((tileIdx % width) / cell);
-    const cy = Math.floor(Math.floor(tileIdx / width) / cell);
+// 細セルごとに決まる語根。同じ細セルの国名に共通の音・字が混ざり系統が揃う。
+// セル境界で急に変わらないよう、位置が境界に近いほど隣セルの語根も混ぜる。
+function regionalCellRoot(cx, cy, cultureType) {
     let h = (cx * 374761393 + cy * 668265263) >>> 0;
     h = ((h ^ (h >> 13)) * 1274126177) >>> 0;
     if (cultureType === 'KANJI') return KANJI_CHARS[h % KANJI_CHARS.length];
     return NAME_SYLLABLES[h % NAME_SYLLABLES.length];
+}
+
+function regionalNameRoot(tileIdx, cultureType) {
+    const cell = regionCellSize();
+    const x = tileIdx % width, y = Math.floor(tileIdx / width);
+    const cx = Math.floor(x / cell), cy = Math.floor(y / cell);
+    // セル内での相対位置。中心では自セルの語根、境界では隣セルと半々に近づく。
+    const fx = (x - cx * cell + 0.5) / cell;
+    const fy = (y - cy * cell + 0.5) / cell;
+    const candidates = [];
+    for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+            const wx = Math.max(0, 1 - Math.abs(fx - (dx + 0.5)));
+            const wy = Math.max(0, 1 - Math.abs(fy - (dy + 0.5)));
+            const w = wx * wy;
+            if (w > 0) candidates.push({ root: regionalCellRoot(cx + dx, cy + dy, cultureType), w: w });
+        }
+    }
+    let roll = Math.random() * candidates.reduce((sum, c) => sum + c.w, 0);
+    for (const c of candidates) {
+        roll -= c.w;
+        if (roll <= 0) return c.root;
+    }
+    return candidates[0].root;
 }
 
 // 立地（島・沿岸・山地・河川・気候・緯度）から名前の語彙候補を作る。
@@ -832,7 +912,7 @@ function generateLocationBaseName(nation, tileIdx, parent = null) {
     if (fixedName) return fixedName;
     if (!Number.isInteger(tileIdx) || tileIdx < 0 || !width) return nation.generateBaseName();
 
-    const regional = parent ? { inherit: null, cultureHint: null } : findRegionalPredecessor(tileIdx, nation.id);
+    const regional = parent ? { inherit: null, cultureHint: null, score: 0 } : findRegionalPredecessor(tileIdx, nation.id);
     // 都市判定: 同じ旧首都・旧都市を押さえた国は前身の後継とみなす。
     // 地域セルがずれていても働くため、都市スコアが高い前身は地域判定より優先する。
     const city = findCityPredecessor(nation, tileIdx, parent);
@@ -840,17 +920,21 @@ function generateLocationBaseName(nation, tileIdx, parent = null) {
         ? { baseName: parent.baseName, cultureType: parent.cultureType, x: parent.centroid?.x, y: parent.centroid?.y, living: !parent.isDead }
         : (regional.inherit ? { ...regional.inherit, living: false } : null);
     let cityScore = 0;
+    // 地域スコアも継承の重さに効かせる。都市判定が前身を差し替えた場合は
+    // 都市スコアを、地域判定の前身が残った場合は地域スコアを使う。
+    let placeScore = regional.score || 0;
     if (city.inherit) {
         if (parent || !predecessor
             || city.inherit.baseName === predecessor.baseName
             || city.score >= 0.45) {
             predecessor = { ...city.inherit };
             cityScore = city.score;
+            placeScore = Math.max(cityScore, predecessor.baseName === regional.inherit?.baseName ? placeScore : 0);
         }
     }
     const cultureHint = regional.cultureHint || city.cultureHint;
 
-    const rates = cityBoostedRates(nameInheritanceRates(), cityScore);
+    const rates = inheritanceBoostedRates(nameInheritanceRates(), Math.max(cityScore, placeScore));
     // 文化（漢字系/音節系）も土地の系統を引き継ぐ。
     if (predecessor && predecessor.cultureType && Math.random() < rates.culture) {
         nation.cultureType = predecessor.cultureType;
@@ -10289,20 +10373,44 @@ function loadGame(file) {
                     .map(name => name.slice(0, 200)))].slice(0, 10000)
                 : [];
             // 地域ごとの国名メモリ。旧セーブには無いので空で補う。
+            // 旧形式（8×8セル・単一オブジェクト）は、記録座標から細セルへ移して読む。
+            // 新形式（32×32相当の細セル・前身国の配列）はそのまま読む。
             regionNameMemory = {};
             if (data.regionNameMemory && typeof data.regionNameMemory === 'object'
                 && !Array.isArray(data.regionNameMemory)) {
-                Object.entries(data.regionNameMemory).slice(0, 512).forEach(([key, entry]) => {
-                    if (!/^-?\d+,-?\d+$/.test(key) || !entry || typeof entry !== 'object') return;
-                    if (typeof entry.baseName !== 'string' || entry.baseName.length === 0) return;
-                    regionNameMemory[key] = {
+                const normalizeRegionEntry = (entry, fallbackX, fallbackY) => {
+                    if (!entry || typeof entry !== 'object') return null;
+                    if (typeof entry.baseName !== 'string' || entry.baseName.length === 0) return null;
+                    return {
                         baseName: entry.baseName.slice(0, 200),
                         cultureType: entry.cultureType === 'KANJI' ? 'KANJI' : 'ALPHABET',
                         year: toFiniteNumber(entry.year, 0),
-                        x: toFiniteNumber(entry.x, 0),
-                        y: toFiniteNumber(entry.y, 0),
-                        nationId: Number.isInteger(entry.nationId) ? entry.nationId : -1
+                        x: toFiniteNumber(entry.x, fallbackX),
+                        y: toFiniteNumber(entry.y, fallbackY),
+                        nationId: Number.isInteger(entry.nationId) ? entry.nationId : -1,
+                        continent: Number.isInteger(entry.continent) ? entry.continent : -1,
+                        climate: Number.isInteger(entry.climate) ? entry.climate : 3
                     };
+                };
+                Object.entries(data.regionNameMemory).slice(0, 2048).forEach(([key, stored]) => {
+                    if (!/^-?\d+,-?\d+$/.test(key)) return;
+                    const [kx, ky] = key.split(',').map(v => parseInt(v, 10));
+                    const entries = Array.isArray(stored) ? stored.slice(0, 4) : [stored];
+                    entries.forEach(entry => {
+                        // 座標が無い旧データは、旧セル（幅/8）の中心を位置として使う。
+                        const legacyCell = Math.max(8, Math.round((width || 128) / 8));
+                        const normalized = normalizeRegionEntry(entry,
+                            kx * legacyCell + legacyCell / 2, ky * legacyCell + legacyCell / 2);
+                        if (!normalized) return;
+                        const fineKey = regionKeyForXY(
+                            Math.min(Math.max(0, Math.floor(normalized.x)), (width || 128) - 1),
+                            Math.min(Math.max(0, Math.floor(normalized.y)), (height || width || 128) - 1));
+                        const existing = Array.isArray(regionNameMemory[fineKey])
+                            ? regionNameMemory[fineKey] : [];
+                        if (existing.some(e => e.nationId === normalized.nationId
+                            && e.baseName === normalized.baseName)) return;
+                        regionNameMemory[fineKey] = [...existing, normalized].slice(0, 4);
+                    });
                 });
             }
             // 都市ごとの国名メモリ。旧セーブには無いので空で補う。
