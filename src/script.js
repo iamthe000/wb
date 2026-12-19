@@ -844,8 +844,12 @@ function geographicNameParts(tileIdx) {
     const x = tileIdx % width, y = Math.floor(tileIdx / width);
     let water = 0, mountain = 0, river = 0, total = 0;
     const waterDirs = { n: 0, s: 0, e: 0, w: 0 };
-    for (let dy = -5; dy <= 5; dy++) {
-        for (let dx = -5; dx <= 5; dx++) {
+    // 走査半径も地図幅に比例させる（中マップ128で従来の±5）。
+    // 固定だと小マップ64では相対的に広すぎて内陸でも沿岸・島の語彙に
+    // なりやすく、大マップ256では狭すぎて沿岸判定が鈍くなる。
+    const geoRadius = Math.max(2, Math.round(((width || 128) / 128) * 5));
+    for (let dy = -geoRadius; dy <= geoRadius; dy++) {
+        for (let dx = -geoRadius; dx <= geoRadius; dx++) {
             const nx = x + dx, ny = y + dy;
             total++;
             if (nx < 0 || nx >= width || ny < 0 || ny >= height || grid[ny * width + nx] === 0) {
