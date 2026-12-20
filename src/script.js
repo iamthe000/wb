@@ -377,6 +377,12 @@ let isIslandDefenseEnabled = true;
 let isIsolationismEnabled = true;
 let isFixedProperNamesEnabled = false;
 let fixedProperNamePool = [];
+// 固有名詞固定化で固定する名前が、どの土地の名前だったかの記録。
+// 名前だけをプールしてランダムに再利用すると、継承度合いや土地との
+// 結びつきを迂回して、全然違う場所の国の名前を名乗ってしまう。
+// そのため名前ごとに元の首都・都市の位置を持ち、同じ土地の近くで
+// 生まれた国にだけ、その土地の固定名を使えるようにする。
+let fixedProperNamePlaces = [];
 // 細かい地域セル（地図幅の1/32）ごとの「その土地で使われていた国名」の記憶。
 // 1セルに複数の前身国を残し、距離・大陸・気候で重み付けして解釈する。
 // 同じ土地に後継国・再興国が生まれたとき、前身の名前や文化を引き継ぐために使う。
@@ -406,17 +412,153 @@ function isIsolationistNation(nation) {
     return isIsolationismEnabled && !!nation && nation.isIsolationist === true;
 }
 
-function captureFixedProperNamePool() {
-    fixedProperNamePool = [...new Set(nations
-        .filter(n => n && typeof n.baseName === 'string' && n.baseName.length > 0)
-        .map(n => n.baseName))];
+// 国家の首都・都市・重心から、その国名が属する土地の位置を取り出す。
+// セーブから復元した直後のプレーンオブジェクトでも使えるよう、
+// メソッドには依存しない。
+function fixedProperPlacesForNation(nation) {
+    if (!nation || typeof nation.baseName !== 'string' || nation.baseName.length === 0 || !width) return [];
+    const places = [];
+    const seenTiles = new Set();
+    const addTile = (tileIdx, isCapital) => {
+        if (!Number.isInteger(tileIdx) || tileIdx < 0 || tileIdx >= width * height) return;
+        if (seenTiles.has(tileIdx)) return;
+        seenTiles.add(tileIdx);
+        places.push({
+            baseName: nation.baseName,
+            cultureType: nation.cultureType === 'KANJI' ? 'KANJI' : 'ALPHABET',
+            x: tileIdx % width,
+            y: Math.floor(tileIdx / width),
+            nationId: Number.isInteger(nation.id) ? nation.id : -1,
+            isCapital: !!isCapital
+        });
+    };
+    if (Array.isArray(nation.cities)) {
+        nation.cities.forEach((city, idx) => addTile(city && city.tileIdx, idx === 0));
+    }
+    if (places.length === 0 && Array.isArray(nation.tiles) && nation.tiles.length > 0) {
+        addTile(nation.tiles[0], true);
+    }
+    if (places.length === 0 && nation.centroid
+        && Number.isFinite(nation.centroid.x) && Number.isFinite(nation.centroid.y)
+        && (nation.centroid.x || nation.centroid.y)) {
+        addTile(Math.round(nation.centroid.y) * width + Math.round(nation.centroid.x), true);
+    }
+    return places;
 }
 
-function getFixedProperName(excludeId = -1) {
+function captureFixedProperNamePool() {
+    const named = nations.filter(n => n && typeof n.baseName === 'string' && n.baseName.length > 0);
+    fixedProperNamePool = [...new Set(named.map(n => n.baseName))];
+    fixedProperNamePlaces = named.flatMap(n => fixedProperPlacesForNation(n));
+}
+
+// 位置記録の無い旧セーブでは、現在の国家・地域メモリ・都市メモリから
+// 固定名の土地を復元する。復元できない名前は、場所不明のまま
+// ランダムに使うことはせず、土地判定の候補から外す。
+function ensureFixedProperNamePlaces() {
+    if (!Array.isArray(fixedProperNamePlaces)) fixedProperNamePlaces = [];
+    if (!fixedProperNamePool || fixedProperNamePool.length === 0) return;
+    const known = new Set(fixedProperNamePlaces.map(place => place && place.baseName));
+    const missing = new Set(fixedProperNamePool.filter(name => !known.has(name)));
+    if (missing.size === 0) return;
+    nations.forEach(nation => {
+        if (!nation || !missing.has(nation.baseName)) return;
+        fixedProperNamePlaces.push(...fixedProperPlacesForNation(nation));
+    });
+    Object.values(regionNameMemory || {}).forEach(stored => {
+        (Array.isArray(stored) ? stored : [stored]).forEach(entry => {
+            if (!entry || !missing.has(entry.baseName)) return;
+            if (!Number.isFinite(entry.x) || !Number.isFinite(entry.y)) return;
+            fixedProperNamePlaces.push({
+                baseName: entry.baseName,
+                cultureType: entry.cultureType === 'KANJI' ? 'KANJI' : 'ALPHABET',
+                x: entry.x, y: entry.y,
+                nationId: Number.isInteger(entry.nationId) ? entry.nationId : -1,
+                isCapital: false
+            });
+        });
+    });
+    Object.entries(cityNameMemory || {}).forEach(([tile, entry]) => {
+        if (!entry || !missing.has(entry.baseName)) return;
+        const tileIdx = parseInt(tile, 10);
+        if (!Number.isInteger(tileIdx) || !width) return;
+        fixedProperNamePlaces.push({
+            baseName: entry.baseName,
+            cultureType: entry.cultureType === 'KANJI' ? 'KANJI' : 'ALPHABET',
+            x: Number.isFinite(entry.x) ? entry.x : tileIdx % width,
+            y: Number.isFinite(entry.y) ? entry.y : Math.floor(tileIdx / width),
+            nationId: Number.isInteger(entry.nationId) ? entry.nationId : -1,
+            isCapital: entry.isCapital === true
+        });
+    });
+}
+
+// 固定名の土地と建国地の結びつき（0〜1）。地域前身判定と同じく
+// 地図幅に比例する距離減衰を使い、小・中・大マップで相対挙動を揃える。
+// 海を挟んだ土地の名前は、近くても別地域として門番以下まで落とす。
+function fixedProperPlaceScore(place, x, y, tileIdx) {
+    const dist = Math.hypot((place.x ?? x) - x, (place.y ?? y) - y);
+    const scale = Math.max(6, (width || 128) / 10);
+    let score = Math.exp(-(dist * dist) / (scale * scale));
+    const placeTile = Math.round(place.y) * width + Math.round(place.x);
+    const hereContinent = Number.isInteger(continentMap[tileIdx]) ? continentMap[tileIdx] : -1;
+    const thereContinent = Number.isInteger(continentMap[placeTile]) ? continentMap[placeTile] : -1;
+    if (hereContinent !== -1 && thereContinent !== -1) {
+        score *= hereContinent === thereContinent ? 1 : 0.1;
+    } else {
+        score *= 0.85;
+    }
+    return { score: Math.min(1, score), dist: dist };
+}
+
+// 建国地に最も近い固定名を前身候補として返す。生存国が使っている
+// 名前は奪わず、滅亡国の固定名は同じ土地の後継国が引き継げる。
+function findFixedProperPredecessor(tileIdx, excludeId = -1) {
     if (!isFixedProperNamesEnabled || fixedProperNamePool.length === 0) return null;
-    const availableNames = fixedProperNamePool.filter(name => !isBaseNameTaken(name, excludeId));
-    const namePool = availableNames.length > 0 ? availableNames : fixedProperNamePool;
-    return namePool[Math.floor(Math.random() * namePool.length)];
+    if (!Number.isInteger(tileIdx) || tileIdx < 0 || !width) return null;
+    ensureFixedProperNamePlaces();
+    const pool = new Set(fixedProperNamePool);
+    const x = tileIdx % width, y = Math.floor(tileIdx / width);
+    let best = null;
+    fixedProperNamePlaces.forEach(place => {
+        if (!place || !pool.has(place.baseName)) return;
+        const { score, dist } = fixedProperPlaceScore(place, x, y, tileIdx);
+        if (!best || score > best.score
+            || (score === best.score && place.isCapital && !best.isCapital)) {
+            best = {
+                baseName: place.baseName,
+                cultureType: place.cultureType === 'KANJI' ? 'KANJI' : 'ALPHABET',
+                x: place.x, y: place.y,
+                nationId: place.nationId,
+                isCapital: !!place.isCapital,
+                score: score, dist: dist, living: false
+            };
+        }
+    });
+    // その土地の固定名を生存国が使っている場合は、次点の別の土地の
+    // 名前を代わりに持ち込まず、固定名なしとして扱う。
+    if (best && isLivingBaseNameTaken(best.baseName, excludeId)) return null;
+    return best;
+}
+
+// 固定名を単独で引く経路（独立・反乱）用。土地スコアが門番以下なら
+// 継承度合いが最大でも使わず、スコア0.7以上で満額、間は減衰する。
+// preferredName は分裂元の国名など、土地との連続性が既に保証された名前。
+function getFixedProperName(excludeId = -1, tileIdx = null, preferredName = null) {
+    if (!isFixedProperNamesEnabled || fixedProperNamePool.length === 0) return null;
+    if (preferredName && fixedProperNamePool.includes(preferredName)) return preferredName;
+    let tile = tileIdx;
+    if (!Number.isInteger(tile) || tile < 0) {
+        const nation = nations.find(n => n && n.id === excludeId);
+        const places = nation ? fixedProperPlacesForNation(nation) : [];
+        tile = places.length > 0 ? Math.round(places[0].y) * width + Math.round(places[0].x) : null;
+    }
+    if (!Number.isInteger(tile) || tile < 0 || !width) return null;
+    const candidate = findFixedProperPredecessor(tile, excludeId);
+    if (!candidate || candidate.score <= 0.15) return null;
+    const placeFactor = Math.max(0, Math.min(1, (candidate.score - 0.15) / 0.55));
+    return Math.random() < nameInheritanceRates().exact * placeFactor
+        ? candidate.baseName : null;
 }
 
 let alliances = [];
@@ -913,8 +1055,6 @@ function variantBaseName(baseName, tileIdx, refX, refY, cultureType, excludeId =
 
 // 立地と前身を踏まえた基本名の生成。parent があれば分裂・独立の親国家。
 function generateLocationBaseName(nation, tileIdx, parent = null) {
-    const fixedName = getFixedProperName(nation.id);
-    if (fixedName) return fixedName;
     if (!Number.isInteger(tileIdx) || tileIdx < 0 || !width) return nation.generateBaseName();
 
     const regional = parent ? { inherit: null, cultureHint: null, score: 0 } : findRegionalPredecessor(tileIdx, nation.id);
@@ -935,6 +1075,23 @@ function generateLocationBaseName(nation, tileIdx, parent = null) {
             predecessor = { ...city.inherit };
             cityScore = city.score;
             placeScore = Math.max(cityScore, predecessor.baseName === regional.inherit?.baseName ? placeScore : 0);
+        }
+    }
+    // 固有名詞固定化中は、初期国家の名前も「その土地の前身」としてだけ扱う。
+    // 以前はここでプールからランダムに引いて即返していたため、土地スコアの
+    // 減衰も継承度合いも迂回し、全然違う場所の国の名前を継承していた。
+    // 固定名の土地が建国地に十分近い場合だけ前身候補にし、以下で
+    // 通常の前身と同じ土地スコア減衰・継承率を適用する。
+    if (!parent) {
+        const fixed = findFixedProperPredecessor(tileIdx, nation.id);
+        if (fixed) {
+            if (predecessor && predecessor.baseName === fixed.baseName) {
+                placeScore = Math.max(placeScore, fixed.score);
+            } else if (!predecessor || fixed.score > placeScore) {
+                predecessor = { ...fixed };
+                cityScore = 0;
+                placeScore = fixed.score;
+            }
         }
     }
     const cultureHint = regional.cultureHint || city.cultureHint;
@@ -1166,6 +1323,7 @@ function initGrid(size) {
     partitionPacts = [];
     pactIdCounter = 0;
     fixedProperNamePool = [];
+    fixedProperNamePlaces = [];
     regionNameMemory = {};
     cityNameMemory = {};
     isDrawing = true;
@@ -1747,6 +1905,7 @@ function setupInput() {
         btnToggleFixedProperNames.addEventListener('click', () => {
             isFixedProperNamesEnabled = !isFixedProperNamesEnabled;
             if (isFixedProperNamesEnabled && fixedProperNamePool.length === 0) captureFixedProperNamePool();
+            if (isFixedProperNamesEnabled) ensureFixedProperNamePlaces();
             updateGameRulesUI();
         });
     }
@@ -2979,9 +3138,9 @@ class Nation {
     }
 
     generateBaseName() {
-        const fixedName = getFixedProperName(this.id);
-        if (fixedName) return fixedName;
-
+        // 立地が分からない命名では固定名を引かない。プールからランダムに
+        // 引くと、土地と無関係な国の名前を名乗ってしまうため。
+        // 立地が分かる建国は generateLocationBaseName 側で土地判定する。
         if (this.cultureType === 'KANJI') {
             for(let i=0; i<100; i++) {
                 const len = Math.random() < 0.8 ? 2 : 3;
@@ -3020,10 +3179,9 @@ class Nation {
     }
 
     updateName() {
-        const fixedName = getFixedProperName(this.id);
-        if (fixedName && !fixedProperNamePool.includes(this.baseName)) {
-            this.baseName = fixedName;
-        }
+        // 既存国の基本名は、固有名詞固定化を理由に付け替えない。
+        // 以前はプール外の名前を持つ国が体制名更新のたびに、土地と
+        // 無関係な固定名へランダムに改名されていた。
         const nameInfo = getNationSuffix(this);
         let proposedName = nameInfo.prefix + this.baseName + nameInfo.suffix;
 
@@ -5555,7 +5713,9 @@ function grantIndependence(n, city) {
     newNation.tech = n.tech;
     newNation.religion = n.religion;
     if (isFixedProperNamesEnabled && fixedProperNamePool.length > 0) {
-        newNation.baseName = getFixedProperName(newNation.id);
+        // 独立する都市の土地に属する固定名だけを使う。無ければ都市名由来のまま。
+        const fixedName = getFixedProperName(newNation.id, city.tileIdx);
+        if (fixedName) newNation.baseName = fixedName;
         newNation.updateName();
     }
 
@@ -5713,7 +5873,9 @@ function triggerCityRebellion(n, cities) {
     rebel.tech = n.tech;
     rebel.religion = n.religion;
     if (isFixedProperNamesEnabled && fixedProperNamePool.length > 0) {
-        rebel.baseName = getFixedProperName(rebel.id);
+        // 蜂起した都市の土地に属する固定名だけを使う。無ければ都市名由来のまま。
+        const fixedName = getFixedProperName(rebel.id, cities[0] && cities[0].tileIdx);
+        if (fixedName) rebel.baseName = fixedName;
         rebel.updateName();
     }
     
@@ -10008,7 +10170,7 @@ function saveGame() {
         alliedNationsId, hasShownAlliedNationsModal,
         isSpecialAlliancesEnabled, isEventModalEnabled,
         isIslandDefenseEnabled, isIsolationismEnabled,
-        isFixedProperNamesEnabled, fixedProperNamePool,
+        isFixedProperNamesEnabled, fixedProperNamePool, fixedProperNamePlaces,
         regionNameMemory,
         cityNameMemory,
         nameInheritanceLevel,
@@ -10390,6 +10552,21 @@ function loadGame(file) {
                     .filter(name => typeof name === 'string' && name.length > 0)
                     .map(name => name.slice(0, 200)))].slice(0, 10000)
                 : [];
+            // 固定名の土地。旧セーブには無いので空で補い、後で
+            // 国家・地域メモリ・都市メモリから復元する。
+            fixedProperNamePlaces = Array.isArray(data.fixedProperNamePlaces)
+                ? data.fixedProperNamePlaces
+                    .filter(place => place && typeof place === 'object'
+                        && typeof place.baseName === 'string' && place.baseName.length > 0
+                        && Number.isFinite(place.x) && Number.isFinite(place.y))
+                    .map(place => ({
+                        baseName: place.baseName.slice(0, 200),
+                        cultureType: place.cultureType === 'KANJI' ? 'KANJI' : 'ALPHABET',
+                        x: place.x, y: place.y,
+                        nationId: Number.isInteger(place.nationId) ? place.nationId : -1,
+                        isCapital: place.isCapital === true
+                    })).slice(0, 10000)
+                : [];
             // 地域ごとの国名メモリ。旧セーブには無いので空で補う。
             // 旧形式（8×8セル・単一オブジェクト）は、記録座標から細セルへ移して読む。
             // 新形式（32×32相当の細セル・前身国の配列）はそのまま読む。
@@ -10464,6 +10641,7 @@ function loadGame(file) {
             if (isFixedProperNamesEnabled && fixedProperNamePool.length === 0) {
                 captureFixedProperNamePool();
             }
+            if (isFixedProperNamesEnabled) ensureFixedProperNamePlaces();
 
             // Rehydrate
             nations.forEach(n => {
