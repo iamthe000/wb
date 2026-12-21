@@ -5503,17 +5503,28 @@ function renderMap() {
                     ctx.rotate(a.visualAngle - rot.rad);
                     ctx.strokeStyle = "rgba(0,0,0,0.8)";
                     ctx.lineWidth = Math.max(3 / mapScale, 2);
-                    // 表示スペース（領土のラベル方向の幅）に正式名が
-                    // 収まるなら正式名、収まらなければ略称。
+                    // 正式名が基本。表示スペース（領土のラベル方向の
+                    // 幅）に収まらない場合は、まず文字を小さくして
+                    // 正式名を維持し、それでも読める大きさに収まら
+                    // ないくらい狭いときだけ略称にする。
                     const formalName = allianceDisplayName(a.name);
                     const spanTiles = a.visualLabelSpan > 0
                         ? a.visualLabelSpan
                         : Math.sqrt(a.largestComponentSize);
-                    const availableWidth = spanTiles * TILE_SIZE * 0.92;
-                    const useFormal = allianceLabelFits(
-                        ctx.measureText(formalName).width, availableWidth, a.labelUseFormal);
-                    a.labelUseFormal = useFormal;
-                    const label = useFormal ? formalName : allianceShortLabel(a.name);
+                    // visualLabelSpanは重心中心に領土内へ収まる幅で
+                    // 保守的なので、少しのはみ出しは許容する。
+                    const availableWidth = spanTiles * TILE_SIZE * 1.05;
+                    // 文字の下限は画面上で約8px。これより小さく
+                    // しないと収まらない場合だけ略称に切り替える。
+                    const minFontSize = 8 / (mapScale * zoomLevel);
+                    const layout = allianceLabelLayout(
+                        ctx.measureText(formalName).width, availableWidth,
+                        fontSize, minFontSize, a.labelUseFormal);
+                    a.labelUseFormal = layout.useFormal;
+                    const label = layout.useFormal ? formalName : allianceShortLabel(a.name);
+                    if (layout.useFormal && layout.fontScale < 1) {
+                        ctx.font = `bold ${fontSize * layout.fontScale}px "Yu Gothic", "SimHei", "Segoe UI", sans-serif`;
+                    }
                     ctx.strokeText(label, 0, 0);
                     ctx.fillStyle = a.color;
                     ctx.fillText(label, 0, 0);
@@ -8247,15 +8258,26 @@ function allianceShortLabel(name) {
     return [...short].length < [...raw].length ? short : raw;
 }
 
-// 正式名が表示スペースに収まるかの判定。境界付近で毎フレーム
-// 切り替わってちらつかないよう、前回正式名だった場合は少し
-// はみ出すまで維持し、略称から戻るときは余裕がある場合だけ戻す。
-function allianceLabelFits(textWidth, availableWidth, wasFormal) {
-    if (!(availableWidth > 0)) return false;
-    const ratio = textWidth / availableWidth;
-    if (wasFormal === true) return ratio <= 1.0;
-    if (wasFormal === false) return ratio <= 0.88;
-    return ratio <= 0.94;
+// 正式名を表示できるかの判定と、そのときの文字サイズ倍率。
+// 正式名が基本で、表示スペースに収まらない場合は文字を
+// minFontSize（画面上で読める下限）まで縮小して正式名を維持する。
+// 下限まで縮めても収まらないくらい狭いときだけ略称にする。
+// 境界付近で毎フレーム切り替わってちらつかないよう、前回正式名
+// だった場合は下限を少し割り込むまで維持し、略称から戻るときは
+// 余裕がある場合だけ戻す。
+function allianceLabelLayout(textWidth, availableWidth, fontSize, minFontSize, wasFormal) {
+    if (!(textWidth > 0) || !(availableWidth > 0) || !(fontSize > 0)) {
+        return { useFormal: false, fontScale: 1 };
+    }
+    // 正式名を表示スペースに収めるのに必要な文字サイズ倍率。
+    const neededScale = Math.min(1, availableWidth / textWidth);
+    // 下限まで縮めたときの倍率。これ未満の縮小が必要なら略称。
+    const floorScale = Math.min(1, minFontSize / fontSize);
+    let threshold = floorScale;
+    if (wasFormal === true) threshold = floorScale * 0.92;
+    else if (wasFormal === false) threshold = floorScale * 1.08;
+    const useFormal = neededScale >= threshold;
+    return { useFormal, fontScale: useFormal ? neededScale : 1 };
 }
 
 // 同盟名の生成。結成時の構成国・盟主・地域・理念・時代感から名前を決める。
