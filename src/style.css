@@ -280,6 +280,26 @@ button:active {
     transform: translateY(1px);
 }
 
+/* 地図モード切替: 5モードを縦に並べたコンパクトなボタン群 */
+.map-mode-buttons {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-top: 8px;
+}
+.map-mode-buttons .btn-map-mode {
+    margin-top: 0;
+    padding: 4px 10px;
+    font-size: 0.8em;
+    border-radius: 4px;
+}
+.map-mode-buttons .btn-map-mode.is-active {
+    background: linear-gradient(135deg, var(--color-primary), #00d2ff);
+    color: #020205;
+    border-color: var(--color-primary);
+    box-shadow: 0 0 8px var(--color-primary-glow);
+}
+
 button:disabled {
     background: #1e293b;
     border-color: var(--border-color);
