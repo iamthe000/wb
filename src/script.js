@@ -2540,6 +2540,65 @@ function openAlliancesModal() {
     renderAlliancesContent();
 }
 
+// 同盟名の手動編集。空文字・長すぎる名前・他の同盟との重複は受け付けない。
+// 改称後は customName を立てて拡大時の自動改称で上書きされないようにし、
+// 略称・地図ラベルは新しい名前から生成し直す。名前自体は既存の
+// セーブ形式（alliances[].name）にそのまま保存される。
+const ALLIANCE_NAME_MAX_LENGTH = 60;
+function renameAlliance(alliance, rawName) {
+    if (!alliance) return '同盟が見つかりません';
+    const name = String(rawName ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim().replace(/\s+/g, ' ');
+    if (!name) return '名前を入力してください';
+    if ([...name].length > ALLIANCE_NAME_MAX_LENGTH) return `名前は${ALLIANCE_NAME_MAX_LENGTH}文字以内にしてください`;
+    if (name === alliance.name) return '';
+    if (alliances.some(other => other.id !== alliance.id && other.name === name)) {
+        return '同じ名前の同盟が既にあります';
+    }
+    const oldName = alliance.name;
+    alliance.name = name;
+    alliance.customName = true;
+    alliance.labelUseFormal = null; // 正式名/略称の判定を新しい名前でやり直す
+    alliance.addHistory(`同盟「${oldName}」は「${name}」に改称しました。`);
+    log(`同盟改称: 「${oldName}」は「${name}」に改称されました。`, "log-peace");
+    mapDirty = true;
+    renderRevision++;
+    return '';
+}
+
+function startAllianceNameEdit(alliance, header) {
+    if (!header || header.querySelector('input')) return;
+    header.innerHTML = '';
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.value = alliance.name;
+    input.maxLength = ALLIANCE_NAME_MAX_LENGTH;
+    input.style.cssText = 'flex:1; min-width:0; font-size:0.9em;';
+    const saveBtn = document.createElement('button');
+    saveBtn.textContent = '保存';
+    saveBtn.style.cssText = 'font-size:0.7em; width:auto; padding:2px 10px; margin:0;';
+    const cancelBtn = document.createElement('button');
+    cancelBtn.textContent = 'キャンセル';
+    cancelBtn.style.cssText = 'font-size:0.7em; width:auto; padding:2px 10px; margin:0;';
+    const error = document.createElement('span');
+    error.style.cssText = 'font-size:0.7em; color:#ff6b6b; font-weight:normal;';
+    const save = () => {
+        const message = renameAlliance(alliance, input.value);
+        if (message) { error.textContent = message; input.focus(); return; }
+        renderAlliancesContent();
+        updateNationPanel();
+    };
+    saveBtn.addEventListener('click', save);
+    cancelBtn.addEventListener('click', () => renderAlliancesContent());
+    input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') save();
+        else if (e.key === 'Escape') renderAlliancesContent();
+        e.stopPropagation();
+    });
+    header.append(input, saveBtn, cancelBtn, error);
+    input.focus();
+    input.select();
+}
+
 function renderAlliancesContent() {
     const content = document.getElementById('alliances-content');
     content.innerHTML = '';
@@ -2566,7 +2625,7 @@ function renderAlliancesContent() {
             }).join(', ');
 
             div.innerHTML = `
-                <div style="font-weight:bold; color:${safeColor(a.color)}; font-size:1.1em; border-bottom:1px solid #444; margin-bottom:5px; padding-bottom:3px;">${escapeHtml(a.name)}${allianceAbbreviation(a.name) !== a.name ? `（${escapeHtml(allianceAbbreviation(a.name))}）` : ''}</div>
+                <div class="alliance-name-header" style="font-weight:bold; color:${safeColor(a.color)}; font-size:1.1em; border-bottom:1px solid #444; margin-bottom:5px; padding-bottom:3px; display:flex; align-items:center; gap:8px;"><span>${escapeHtml(a.name)}${allianceAbbreviation(a.name) !== a.name ? `（${escapeHtml(allianceAbbreviation(a.name))}）` : ''}</span></div>
                 <div style="font-size:0.9em; margin-bottom:5px;"><b>加盟国:</b> ${memberNames}</div>
                 <div style="font-size:0.8em; color:#ccc;">
                     総GDP: ${formatNum(stats.gdp)} | 総人口: ${formatNum(stats.pop)} | 推定総軍事力: ${formatNum(stats.military)}
@@ -2578,6 +2637,12 @@ function renderAlliancesContent() {
                     </div>
                 </div>
             `;
+            const editBtn = document.createElement('button');
+            editBtn.textContent = '編集';
+            editBtn.title = '同盟名を編集';
+            editBtn.style.cssText = 'font-size:0.7em; width:auto; padding:2px 10px; margin:0 0 0 auto; background:rgba(255,255,255,0.05); border-color:var(--border-color);';
+            editBtn.addEventListener('click', () => startAllianceNameEdit(a, div.querySelector('.alliance-name-header')));
+            div.querySelector('.alliance-name-header').appendChild(editBtn);
             allianceSection.appendChild(div);
         });
         content.appendChild(allianceSection);
@@ -3275,6 +3340,7 @@ class Alliance {
         this.largestComponentSize = 0;
         this.visualLabelSpan = 0;
         this.labelUseFormal = null;
+        this.customName = false; // ユーザーが手動で改称した同盟は自動改称しない
         this.addHistory(`同盟「${name}」が結成されました。`);
     }
 
@@ -4615,7 +4681,8 @@ function loop() {
             const signature = [
                 renderRevision, width, height, canvas.width, canvas.height,
                 window.devicePixelRatio || 1, mapMode, renderMode, activeScenario,
-                zoomLevel, panX, panY, mapRotationDeg, isDrawing, isTerrainEditMode,
+                zoomLevel, panX, panY, mapRotationDeg, isLabelCameraFollowEnabled,
+                isDrawing, isTerrainEditMode,
                 selectedNationId, selected ? selected.name : '',
                 selected ? selected.color : '',
                 selected ? selected.atWarWith.join(',') : '',
@@ -7853,7 +7920,7 @@ function simulateTick() {
                 // 関係が良好なら「連合国」として結集しやすい
                 if (!n.allies.includes(target.id) && n.relations[target.id] > 60 && !n.atWarWith.includes(target.id)) {
                     if (Math.random() < 0.2) {
-                        const existingAllies = alliances.find(a => a.name === "連合国");
+                        const existingAllies = alliances.find(a => a.id === alliedNationsId || a.name === "連合国");
                         if (existingAllies) {
                             // 既存の「連合国」に加入
                             if (n.allianceId === -1 && target.allianceId === existingAllies.id) {
@@ -8480,7 +8547,7 @@ function generateAllianceName(members) {
 // 二国間名のまま構成国が4カ国以上に広がったら、地域・理念を冠した名前に改称する。
 // それ以外の改名はしない（盟主交代や加入・離脱のたびに名前が変わると追いにくいため）。
 function maybeRenameAllianceOnExpansion(alliance) {
-    if (!alliance || alliance.members.length < 4) return;
+    if (!alliance || alliance.customName || alliance.members.length < 4) return;
     if (!alliance.name.includes('・') && !alliance.name.includes('-')) return;
     const members = alliance.members.map(id => nations.find(n => n.id === id)).filter(Boolean);
     if (members.length < 4) return;
@@ -11466,6 +11533,7 @@ function sanitizeLoadedAlliance(a) {
     a.largestComponentSize = Math.max(0, toFiniteNumber(a.largestComponentSize, 0));
     a.visualLabelSpan = Math.max(0, toFiniteNumber(a.visualLabelSpan, 0));
     a.labelUseFormal = typeof a.labelUseFormal === 'boolean' ? a.labelUseFormal : null;
+    a.customName = a.customName === true;
 }
 
 function sanitizeLoadedOrganization(o) {
