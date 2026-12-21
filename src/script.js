@@ -2533,7 +2533,7 @@ function renderAlliancesContent() {
             }).join(', ');
 
             div.innerHTML = `
-                <div style="font-weight:bold; color:${safeColor(a.color)}; font-size:1.1em; border-bottom:1px solid #444; margin-bottom:5px; padding-bottom:3px;">${escapeHtml(a.name)}</div>
+                <div style="font-weight:bold; color:${safeColor(a.color)}; font-size:1.1em; border-bottom:1px solid #444; margin-bottom:5px; padding-bottom:3px;">${escapeHtml(a.name)}${allianceAbbreviation(a.name) !== a.name ? `（${escapeHtml(allianceAbbreviation(a.name))}）` : ''}</div>
                 <div style="font-size:0.9em; margin-bottom:5px;"><b>加盟国:</b> ${memberNames}</div>
                 <div style="font-size:0.8em; color:#ccc;">
                     総GDP: ${formatNum(stats.gdp)} | 総人口: ${formatNum(stats.pop)} | 推定総軍事力: ${formatNum(stats.military)}
@@ -5486,9 +5486,10 @@ function renderMap() {
                     ctx.rotate(a.visualAngle - rot.rad);
                     ctx.strokeStyle = "rgba(0,0,0,0.8)";
                     ctx.lineWidth = Math.max(3 / mapScale, 2);
-                    ctx.strokeText(a.name, 0, 0);
+                    const label = allianceAbbreviation(a.name);
+                    ctx.strokeText(label, 0, 0);
                     ctx.fillStyle = a.color;
-                    ctx.fillText(a.name, 0, 0);
+                    ctx.fillText(label, 0, 0);
                     ctx.restore();
                 }
             });
@@ -8133,6 +8134,82 @@ function simulateTick() {
     }
 }
 
+// 同盟名の略称。正式名から決定的に生成するのでセーブ形式は変えず、
+// 既存セーブの同盟にもそのまま使える。地図ラベルでは略称を表示し、
+// 正式名は同盟モーダル・国家パネル・ログで維持する。
+// アルファベット名は各語の頭文字を大文字で（Northern Free Alliance → NFA、
+// Iron Axis → IA）。漢字名は地域・理念・語尾の主要な漢字を拾って2〜4字に
+// （北方自由同盟 → 北自盟、鉄枢軸 → 鉄枢、蒼都条約 → 蒼都条）。
+function allianceAbbreviation(name) {
+    const raw = String(name || '').trim();
+    if (!raw) return raw;
+    // 同名回避で付いた結成年と連番は略称には含めない。
+    const core = raw.replace(/^\d+年/, '').replace(/・\d+$/, '');
+    if (/[A-Za-z]/.test(core)) {
+        const parts = core.split(/[\s\-・]+/).filter(Boolean);
+        if (parts.length < 2) return core;
+        return parts.map(part => {
+            const latin = part.match(/[A-Za-z]/);
+            // ラテン文字の語は頭文字を大文字で。カタカナ・漢字の地名が
+            // 混ざる場合はその先頭1字を拾う（アルフヘイム Treaty → アT）。
+            return latin ? latin[0].toUpperCase() : [...part][0];
+        }).join('');
+    }
+    if (core.length <= 2) return core;
+    // 漢字を含まない名前（インターナショナル等）はそのまま。
+    if (!/[\u4e00-\u9fff]/.test(core)) return core;
+    // 二国間名（◯◯・◯◯同盟）は各国名の先頭字＋語尾の略字。
+    const suffixAbbr = [
+        ['安全保障機構', '安機'], ['安全保障圏', '安圏'], ['条約機構', '条機'],
+        ['防衛機構', '防機'], ['防衛圏', '防圏'], ['聖同盟', '聖盟'],
+        ['共同体', '共'], ['社会主義', '社'], ['同盟', '盟'], ['連合', '連'],
+        ['協定', '協'], ['盟約', '盟'], ['連邦', '連'], ['条約', '条'],
+        ['枢軸', '枢'], ['陣営', '陣'], ['軍盟', '軍盟'], ['ブロック', 'ブ'],
+        ['北方', '北'], ['南方', '南'], ['東方', '東'], ['西方', '西'],
+        ['中央', '中央'], ['海洋', '海'], ['砂漠', '砂'], ['自由', '自'],
+        ['王冠', '王'], ['秩序', '秩'], ['太陽神教', '太'], ['海霊信仰', '海'],
+        ['機械崇拝', '機'], ['自然の秩序', '自'], ['混沌', '混'], ['虚無', '虚'],
+        ['圏', '圏'], ['盟', '盟']
+    ];
+    let rest = core;
+    let suffix = '';
+    for (const [word, abbr] of suffixAbbr) {
+        if (rest.length > word.length && rest.endsWith(word)) {
+            suffix = abbr;
+            rest = rest.slice(0, -word.length);
+            break;
+        }
+    }
+    // 語尾が既知の形でない名前（連合国等）は略さない。
+    if (!suffix) return core;
+    // 残り（地域・理念・地名・国名）を既知の複合語で区切り、各区切りの
+    // 先頭字を拾う。未知の地名は2字まで残す（朝霧原盟約 → 朝霧盟）。
+    const compounds = suffixAbbr.map(([word]) => word)
+        .filter(word => word.length >= 2)
+        .sort((a, b) => b.length - a.length);
+    let head = '';
+    const segments = rest.split('・').filter(Boolean);
+    for (const segment of segments) {
+        let seg = segment;
+        while (seg.length > 0) {
+            const hit = compounds.find(word => seg.startsWith(word));
+            if (hit) {
+                const entry = suffixAbbr.find(([word]) => word === hit);
+                head += entry ? entry[1] : [...hit][0];
+                seg = seg.slice(hit.length);
+            } else {
+                // 未知の地名・国名は先頭2字まで（区切りが複数ある二国間名では先頭1字）。
+                const take = segments.length > 1 ? 1 : Math.min(2, seg.length);
+                head += [...seg].slice(0, take).join('');
+                seg = seg.slice(take);
+                if (seg.length > 0 && !compounds.some(word => seg.startsWith(word))) break;
+            }
+        }
+    }
+    const abbr = head + suffix;
+    return abbr && abbr.length < core.length ? [...abbr].slice(0, 4).join('') : core;
+}
+
 // 同盟名の生成。結成時の構成国・盟主・地域・理念・時代感から名前を決める。
 // 既存セーブの同盟名はそのまま維持し、新規結成（と二国間名からの拡大改称）にだけ適用する。
 function allianceCapitalPlace(n) {
@@ -10711,7 +10788,10 @@ function updateNationPanel() {
     let allianceText = "なし";
     if (n.allianceId !== -1) {
         const alliance = alliances.find(a => a.id === n.allianceId);
-        if (alliance) allianceText = alliance.name;
+        if (alliance) {
+            const abbr = allianceAbbreviation(alliance.name);
+            allianceText = abbr !== alliance.name ? `${alliance.name}（${abbr}）` : alliance.name;
+        }
     }
     document.getElementById('n-alliance').innerText = allianceText;
 
