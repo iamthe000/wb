@@ -522,6 +522,10 @@ let isEventModalEnabled = false;
 let isIslandDefenseEnabled = true;
 let isIsolationismEnabled = true;
 let isFixedProperNamesEnabled = false;
+// 地図ラベル（国名・同盟名）の文字サイズをズームに追随させるか。
+// 既定はオフで、ズームしても画面上の文字の大きさはそのまま
+// （領土の広さによる大小は維持）。オンで従来通り緩やかに追随する。
+let isLabelCameraFollowEnabled = false;
 let fixedProperNamePool = [];
 // 固有名詞固定化で固定する名前が、どの土地の名前だったかの記録。
 // 名前だけをプールしてランダムに再利用すると、継承度合いや土地との
@@ -2273,6 +2277,14 @@ function setupInput() {
         });
     }
 
+    const btnToggleLabelCameraFollow = document.getElementById('btn-toggle-label-camera-follow');
+    if (btnToggleLabelCameraFollow) {
+        btnToggleLabelCameraFollow.addEventListener('click', () => {
+            isLabelCameraFollowEnabled = !isLabelCameraFollowEnabled;
+            updateGameRulesUI();
+        });
+    }
+
     const btnToggleFixedProperNames = document.getElementById('btn-toggle-fixed-proper-names');
     if (btnToggleFixedProperNames) {
         btnToggleFixedProperNames.addEventListener('click', () => {
@@ -2323,6 +2335,12 @@ function updateGameRulesUI() {
     if (btnFixedProperNames) {
         btnFixedProperNames.innerText = isFixedProperNamesEnabled ? 'オン' : 'オフ';
         btnFixedProperNames.style.background = isFixedProperNamesEnabled ? '#27ae60' : '#c0392b';
+    }
+
+    const btnLabelCameraFollow = document.getElementById('btn-toggle-label-camera-follow');
+    if (btnLabelCameraFollow) {
+        btnLabelCameraFollow.innerText = isLabelCameraFollowEnabled ? 'オン' : 'オフ';
+        btnLabelCameraFollow.style.background = isLabelCameraFollowEnabled ? '#27ae60' : '#c0392b';
     }
 
     const nameInheritanceSlider = document.getElementById('name-inheritance-level');
@@ -8276,18 +8294,21 @@ function allianceShortLabel(name) {
 // 画面上（ズーム1倍）の目安は、同盟名（emphasis 1.15）で
 // 30タイル約11px、400タイル約14px、2500タイル約20px、
 // 10000タイル約29px（上限）。国名はその約87%で下限約9px。
-// ズームには緩やかに追随させる（画面上は zoom^0.35 倍）。
-// ズームインで地図ほどは大きくならず、ズームアウトでも
-// 読める大きさを保つ。正式名/略称の切り替え判定は
+// カメラ追従がオンのときだけズームに緩やかに追随させる
+// （画面上は zoom^0.35 倍）。オフ（既定）ではズームしても
+// 画面上の文字の大きさはそのままで、領土の広さによる大小だけが残る。
+// 正式名/略称の切り替え判定は
 // allianceLabelLayout 側で表示スペースに対して行うため、
 // この基本サイズを変えても切り替えの閾値（下限約8px）は変わらない。
-function mapLabelFontSize(componentSize, mapScaleValue, zoom, emphasis) {
+function mapLabelFontSize(componentSize, mapScaleValue, zoom, emphasis,
+    cameraFollow = isLabelCameraFollowEnabled) {
     const comp = Number.isFinite(componentSize) && componentSize > 0 ? componentSize : 0;
     const scale = Number.isFinite(mapScaleValue) && mapScaleValue > 0 ? mapScaleValue : 1;
     const z = clamp(Number.isFinite(zoom) && zoom > 0 ? zoom : 1, 0.5, 10);
     const emph = Number.isFinite(emphasis) && emphasis > 0 ? emphasis : 1;
     const screenSize = clamp(8.5 + Math.sqrt(comp) * 0.17, 9, 26) * emph;
-    return screenSize * Math.pow(z, 0.35) / (scale * z);
+    const zoomFactor = cameraFollow === true ? Math.pow(z, 0.35) : 1;
+    return screenSize * zoomFactor / (scale * z);
 }
 
 // 正式名を表示できるかの判定と、そのときの文字サイズ倍率。
@@ -11170,6 +11191,7 @@ function saveGame() {
         isSpecialAlliancesEnabled, isEventModalEnabled,
         isIslandDefenseEnabled, isIsolationismEnabled,
         isFixedProperNamesEnabled, fixedProperNamePool, fixedProperNamePlaces,
+        isLabelCameraFollowEnabled,
         regionNameMemory,
         cityNameMemory,
         nameInheritanceLevel,
@@ -11570,6 +11592,8 @@ function loadGame(file) {
             isIsolationismEnabled = data.isIsolationismEnabled !== undefined
                 ? data.isIsolationismEnabled === true : true;
             isFixedProperNamesEnabled = data.isFixedProperNamesEnabled === true;
+            // 文字のカメラ追従。旧セーブには無いのでオフで補う。
+            isLabelCameraFollowEnabled = data.isLabelCameraFollowEnabled === true;
             fixedProperNamePool = Array.isArray(data.fixedProperNamePool)
                 ? [...new Set(data.fixedProperNamePool
                     .filter(name => typeof name === 'string' && name.length > 0)
