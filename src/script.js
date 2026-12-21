@@ -642,12 +642,6 @@ function isPuppetBorder(o1, o2, nationsById) {
     return a.isPuppet && b.isPuppet && a.masterId !== -1 && a.masterId === b.masterId;
 }
 
-function updateMapRotationUI() {
-    const needle = document.getElementById('compass-needle');
-    if (needle) needle.style.transform = `rotate(${normalizeMapRotationDeg(mapRotationDeg)}deg)`;
-    const btn = document.getElementById('btn-compass');
-    if (btn) btn.style.opacity = Math.abs(normalizeMapRotationDeg(mapRotationDeg)) < 0.5 ? '0.55' : '1';
-}
 let isPanning = false;
 let lastMouseX = 0;
 let lastMouseY = 0;
@@ -656,25 +650,15 @@ let mouseDownX = 0;
 let mouseDownY = 0;
 let lastTouchDistance = 0;
 let lastTouchCenter = { x: 0, y: 0 };
-// 二本指ジェスチャー（Googleマップ風）: 二本指を回すと地図が回転、
-// 指間距離が変わるとピンチズーム、同方向に動かすとパン。開始直後は
-// 判別がつくまで何も適用せず、一度決まったら指を離すまで固定する。
-let twoFingerGesture = null; // { mode, startCenter, startDistance, startAngleDeg, startRotationDeg }
+// 二本指ジェスチャー（Googleマップ風）: 回転・ピンチズーム・パンを
+// 判別してどれか一つに固定するのではなく、毎回の動きから角度差・
+// 距離比・中心移動をそのまま同時に適用する。実機では指を回す動きに
+// 距離や中心の変化が必ず混ざるため、判別固定だと回転に入れず
+// 「回せない」状態になりやすい。
+let lastTwoFinger = null; // { center, distance, angleDeg }
 let isMouseRotating = false;
 let mouseRotateLastAngleDeg = 0;
 let mouseRotateLastX = 0;
-
-// 二本指の動きの判別。戻り値は 'pinch' / 'rotate' / 'pan' / null（判別中）。
-// 回転は指の弧の長さ（角度変化×指間距離/2）に換算して他と比較する。
-function classifyTwoFingerGesture(centerDeltaX, centerDeltaY, distanceDelta, angleDeltaDeg, startDistance) {
-    const centerMove = Math.hypot(centerDeltaX, centerDeltaY);
-    const absDist = Math.abs(distanceDelta);
-    const rotationArc = Math.abs(angleDeltaDeg) * Math.PI / 180 * Math.max(startDistance, 40) / 2;
-    if (Math.max(centerMove, absDist, rotationArc) < 10) return null;
-    if (rotationArc >= absDist && rotationArc >= centerMove) return 'rotate';
-    if (absDist >= centerMove * 0.7) return 'pinch';
-    return 'pan';
-}
 
 // 角度差を -180〜180 度に正規化する（回転ジェスチャーの差分用）。
 function angleDeltaDeg(fromDeg, toDeg) {
@@ -683,7 +667,6 @@ function angleDeltaDeg(fromDeg, toDeg) {
 
 function setMapRotationDeg(value) {
     mapRotationDeg = normalizeMapRotationDeg(value);
-    updateMapRotationUI();
 }
 
 // 北が上に近い角度（±6度以内）では0度に吸着させる。
@@ -1517,6 +1500,20 @@ function setupInput() {
             isSpacePressed = false;
         }
     });
+    // 地図ボタン廃止に伴う代替: Nで北を上へ、0で表示リセット。
+    window.addEventListener('keydown', e => {
+        const tag = document.activeElement && document.activeElement.tagName;
+        if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
+        if (e.code === 'KeyN') {
+            setMapRotationDeg(0);
+        } else if (e.code === 'Digit0' || e.code === 'Numpad0') {
+            zoomLevel = 1.0;
+            panX = 0;
+            panY = 0;
+            setMapRotationDeg(0);
+        }
+    });
 
     // 2. マウスホイールによるズーム (カーソル位置中心)
     canvas.addEventListener('wheel', e => {
@@ -1546,10 +1543,11 @@ function setupInput() {
         lastMouseX = e.clientX;
         lastMouseY = e.clientY;
 
-        // Ctrl+ドラッグで地図を回転（二本指回転のマウス版）。
-        // キャンバス中心の周りを掴んで回す感覚で、中心に近い場合は
-        // 横移動量で回す。
-        if (e.ctrlKey && e.button === 0) {
+        // Ctrl+ドラッグ / Alt+ドラッグで地図を回転（二本指回転のマウス版）。
+        // macOSではCtrl+クリックが右クリック扱い（button=2）になるため、
+        // ボタンは問わない。キャンバス中心の周りを掴んで回す感覚で、
+        // 中心に近い場合は横移動量で回す。
+        if ((e.ctrlKey || e.altKey) && (e.button === 0 || e.button === 2)) {
             isMouseRotating = true;
             isPanning = false;
             mousePressed = false;
@@ -1636,7 +1634,13 @@ function setupInput() {
         }
     });
 
-    // 4. タッチスクリーンピンチズーム & パン
+    // iOS Safariのピンチ（ページズーム）ジェスチャーに二本指操作を
+    // 取られないようにする。touch-action:none と併用。
+    ['gesturestart', 'gesturechange', 'gestureend'].forEach(type => {
+        canvas.addEventListener(type, e => e.preventDefault(), { passive: false });
+    });
+
+    // 4. タッチスクリーン: 一本指パン/描画、二本指は回転+ピンチ+パン同時
     canvas.addEventListener('touchstart', e => {
         if (e.touches.length === 1) {
             const isDrawOrEdit = isDrawing || isTerrainEditMode;
@@ -1657,12 +1661,10 @@ function setupInput() {
             mousePressed = false;
             lastTouchDistance = getTouchDistance(e);
             lastTouchCenter = getTouchCenter(e);
-            twoFingerGesture = {
-                mode: null,
-                startCenter: { ...lastTouchCenter },
-                startDistance: lastTouchDistance,
-                startAngleDeg: getTouchAngleDeg(e),
-                startRotationDeg: mapRotationDeg
+            lastTwoFinger = {
+                center: { ...lastTouchCenter },
+                distance: lastTouchDistance,
+                angleDeg: getTouchAngleDeg(e)
             };
         }
         e.preventDefault();
@@ -1684,74 +1686,41 @@ function setupInput() {
         } else if (e.touches.length === 2) {
             const dist = getTouchDistance(e);
             const center = getTouchCenter(e);
-            if (!twoFingerGesture) {
-                twoFingerGesture = {
-                    mode: null,
-                    startCenter: { ...center },
-                    startDistance: dist,
-                    startAngleDeg: getTouchAngleDeg(e),
-                    startRotationDeg: mapRotationDeg
-                };
-                lastTouchDistance = dist;
-                lastTouchCenter = center;
+            const angleDeg = getTouchAngleDeg(e);
+            if (!lastTwoFinger) {
+                lastTwoFinger = { center: { ...center }, distance: dist, angleDeg };
             } else {
-                if (!twoFingerGesture.mode) {
-                    twoFingerGesture.mode = classifyTwoFingerGesture(
-                        center.x - twoFingerGesture.startCenter.x,
-                        center.y - twoFingerGesture.startCenter.y,
-                        dist - twoFingerGesture.startDistance,
-                        angleDeltaDeg(twoFingerGesture.startAngleDeg, getTouchAngleDeg(e)),
-                        twoFingerGesture.startDistance
-                    );
-                    // 判別がついた時点を基準にし直し、判別中の動きで
-                    // ズーム/パン/回転が跳ねないようにする
-                    if (twoFingerGesture.mode) {
-                        twoFingerGesture.startCenter = { ...center };
-                        twoFingerGesture.startDistance = dist;
-                        twoFingerGesture.startAngleDeg = getTouchAngleDeg(e);
-                        twoFingerGesture.startRotationDeg = mapRotationDeg;
-                        lastTouchDistance = dist;
-                        lastTouchCenter = center;
-                    }
-                } else if (twoFingerGesture.mode === 'rotate') {
-                    const targetDeg = twoFingerGesture.startRotationDeg +
-                        angleDeltaDeg(twoFingerGesture.startAngleDeg, getTouchAngleDeg(e));
-                    const deltaDeg = angleDeltaDeg(mapRotationDeg, targetDeg);
-                    if (deltaDeg !== 0) {
-                        const rect = canvas.getBoundingClientRect();
-                        rotatePanAroundPoint(
-                            center.x - rect.left - rect.width / 2,
-                            center.y - rect.top - rect.height / 2,
-                            deltaDeg
-                        );
-                        setMapRotationDeg(targetDeg);
-                    }
-                    // 回しながら指を動かした分はパンとして追随させる
-                    panX += (center.x - lastTouchCenter.x);
-                    panY += (center.y - lastTouchCenter.y);
-                    lastTouchDistance = dist;
-                    lastTouchCenter = center;
-                } else {
-                    if (twoFingerGesture.mode === 'pinch' && lastTouchDistance > 0) {
-                        const factor = dist / lastTouchDistance;
-                        const newZoom = clamp(zoomLevel * factor, 0.5, 10.0);
+                // 判別して固定せず、角度差・距離比・中心移動を同時に適用する
+                // （Googleマップと同じ）。指を回す動きに混ざる距離・中心の
+                // 変化で回転が握り潰されない。
+                const rect = canvas.getBoundingClientRect();
+                const rx = center.x - rect.left - rect.width / 2;
+                const ry = center.y - rect.top - rect.height / 2;
 
-                        const rect = canvas.getBoundingClientRect();
-                        const rx = center.x - rect.left - rect.width / 2;
-                        const ry = center.y - rect.top - rect.height / 2;
+                // パン（中心の移動分）
+                panX += center.x - lastTwoFinger.center.x;
+                panY += center.y - lastTwoFinger.center.y;
 
-                        panX = rx - (rx - panX) * (newZoom / zoomLevel);
-                        panY = ry - (ry - panY) * (newZoom / zoomLevel);
-                        zoomLevel = newZoom;
-                    }
-
-                    panX += (center.x - lastTouchCenter.x);
-                    panY += (center.y - lastTouchCenter.y);
-
-                    lastTouchDistance = dist;
-                    lastTouchCenter = center;
+                // 回転（指の下の位置が動かないようパンを補正）
+                const deltaDeg = angleDeltaDeg(lastTwoFinger.angleDeg, angleDeg);
+                if (deltaDeg !== 0) {
+                    rotatePanAroundPoint(rx, ry, deltaDeg);
+                    setMapRotationDeg(mapRotationDeg + deltaDeg);
                 }
+
+                // ピンチズーム（中心を基準に）
+                if (lastTwoFinger.distance > 0 && dist > 0) {
+                    const factor = dist / lastTwoFinger.distance;
+                    const newZoom = clamp(zoomLevel * factor, 0.5, 10.0);
+                    panX = rx - (rx - panX) * (newZoom / zoomLevel);
+                    panY = ry - (ry - panY) * (newZoom / zoomLevel);
+                    zoomLevel = newZoom;
+                }
+
+                lastTwoFinger = { center: { ...center }, distance: dist, angleDeg };
             }
+            lastTouchDistance = dist;
+            lastTouchCenter = center;
         }
         e.preventDefault();
     }, { passive: false });
@@ -1776,8 +1745,8 @@ function setupInput() {
         }
         lastTouchDistance = 0;
         if (!e.touches || e.touches.length < 2) {
-            if (twoFingerGesture && twoFingerGesture.mode === 'rotate') snapMapRotationToNorth();
-            twoFingerGesture = null;
+            if (lastTwoFinger) snapMapRotationToNorth();
+            lastTwoFinger = null;
         }
     });
 
@@ -1785,7 +1754,7 @@ function setupInput() {
         isPanning = false;
         mousePressed = false;
         lastTouchDistance = 0;
-        twoFingerGesture = null;
+        lastTwoFinger = null;
     });
 
     // 右クリックメニュー無効化
@@ -2117,35 +2086,6 @@ function setupInput() {
             updateGameRulesUI();
         });
     }
-
-    // Map zoom & pan controls clicks
-    function zoomToCenter(factor) {
-        const newZoom = clamp(zoomLevel * factor, 0.5, 10.0);
-        panX = panX * (newZoom / zoomLevel);
-        panY = panY * (newZoom / zoomLevel);
-        zoomLevel = newZoom;
-    }
-
-    document.getElementById('btn-zoom-in').addEventListener('click', () => { zoomToCenter(1.15); });
-    document.getElementById('btn-zoom-out').addEventListener('click', () => { zoomToCenter(1 / 1.15); });
-    document.getElementById('btn-zoom-reset').addEventListener('click', () => {
-        zoomLevel = 1.0;
-        panX = 0;
-        panY = 0;
-        setMapRotationDeg(0);
-    });
-
-    // コンパスボタン: 回転だけを戻して北を上にする
-    const btnCompass = document.getElementById('btn-compass');
-    if (btnCompass) {
-        btnCompass.addEventListener('click', () => { setMapRotationDeg(0); });
-    }
-    updateMapRotationUI();
-
-    document.getElementById('btn-pan-up').addEventListener('click', () => { panY += 50; });
-    document.getElementById('btn-pan-down').addEventListener('click', () => { panY -= 50; });
-    document.getElementById('btn-pan-left').addEventListener('click', () => { panX += 50; });
-    document.getElementById('btn-pan-right').addEventListener('click', () => { panX -= 50; });
 
     updateGameRulesUI();
 }
@@ -10935,7 +10875,6 @@ function loadGame(file) {
             document.getElementById('info-tension').innerText = worldTension.toFixed(1) + "%";
             document.getElementById('top-ui-tension').innerText = worldTension.toFixed(1) + "%";
             document.getElementById('simSpeed').value = simSpeed;
-            updateMapRotationUI();
             // 旧実装に残っていた未定義関数を呼ばない。設定UIは下でまとめて更新する。
             updateGameRulesUI();
 
