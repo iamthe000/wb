@@ -1,6 +1,6 @@
 // Bump the version suffix whenever the cached files change,
 // so old caches are dropped on activate.
-var CACHE_NAME = 'terl-v16';
+var CACHE_NAME = 'terl-v17';
 // Relative to this service worker's scope, so it works both at
 // https://iamthe000.github.io/wb/ and anywhere else.
 var urlsToCache = [
