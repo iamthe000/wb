@@ -787,21 +787,17 @@ input[type="range"]::-webkit-slider-thumb:hover {
     transform: translateY(1px);
 }
 
-#map-controls-overlay .tilt-controls {
+#map-controls-overlay .compass-controls {
     flex-direction: row;
     gap: 6px;
-    font-size: 0.8em;
-    color: var(--text-primary);
 }
 
-#map-controls-overlay .tilt-controls input[type="range"] {
-    width: 72px;
-    margin: 0;
-}
-
-#map-tilt-value {
-    min-width: 28px;
-    text-align: right;
+#compass-needle {
+    display: inline-block;
+    color: #e74c3c;
+    font-size: 0.85em;
+    line-height: 1;
+    transition: transform 0.1s linear;
 }
 
 #map-controls-overlay .pan-controls {
