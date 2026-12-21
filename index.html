@@ -172,7 +172,13 @@
             <div class="stat-row"><span>大国協調:</span> <span id="info-concert" style="font-weight:bold; color:#4db8ff;">非発足</span></div>
             <button id="btn-ranking">📊 国力ランキング</button>
             <button id="btn-alliances">🌐 同盟・国際機関</button>
-            <button id="btn-map-mode">地図モード: 政治</button>
+            <div class="map-mode-buttons" role="group" aria-label="地図モード">
+                <button type="button" class="btn-map-mode is-active" data-map-mode="political" aria-pressed="true">政治</button>
+                <button type="button" class="btn-map-mode" data-map-mode="terrain" aria-pressed="false">地形</button>
+                <button type="button" class="btn-map-mode" data-map-mode="climate" aria-pressed="false">気候</button>
+                <button type="button" class="btn-map-mode" data-map-mode="military" aria-pressed="false">軍事</button>
+                <button type="button" class="btn-map-mode" data-map-mode="alliance" aria-pressed="false">同盟</button>
+            </div>
             <button id="btn-terrain-edit">🛠 地形編集: オフ</button>
             <div id="sim-edit-tools" style="display:none; margin-top: 8px; padding:10px; background:rgba(0,0,0,0.2); border-radius:6px; border: 1px solid var(--border-color);">
                 <button id="btn-brush-sim" style="width:100%;">ブラシ: 陸地</button>

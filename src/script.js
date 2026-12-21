@@ -2002,24 +2002,22 @@ function setupInput() {
         isPaused = !isPaused;
     });
 
-    document.getElementById('btn-map-mode').addEventListener('click', (e) => {
-        if (mapMode === 'political') {
-            mapMode = 'terrain';
-            e.target.innerText = '地図モード: 地形';
-        } else if (mapMode === 'terrain') {
-            mapMode = 'climate';
-            e.target.innerText = '地図モード: 気候';
-        } else if (mapMode === 'climate') {
-            mapMode = 'military';
-            e.target.innerText = '地図モード: 軍事';
-        } else if (mapMode === 'military') {
-            mapMode = 'alliance';
-            e.target.innerText = '地図モード: 同盟';
-        } else {
-            mapMode = 'political';
-            e.target.innerText = '地図モード: 政治';
-        }
+    // 地図モードは順送りではなく、モードごとのボタンで直接切り替える。
+    const mapModeButtons = document.querySelectorAll('.btn-map-mode');
+    const syncMapModeButtons = () => {
+        mapModeButtons.forEach((btn) => {
+            const active = btn.dataset.mapMode === mapMode;
+            btn.classList.toggle('is-active', active);
+            btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        });
+    };
+    mapModeButtons.forEach((btn) => {
+        btn.addEventListener('click', () => {
+            mapMode = btn.dataset.mapMode;
+            syncMapModeButtons();
+        });
     });
+    syncMapModeButtons();
 
     document.getElementById('simSpeed').addEventListener('input', (e) => {
         simSpeed = parseInt(e.target.value);
