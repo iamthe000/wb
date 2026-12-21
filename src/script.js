@@ -651,6 +651,34 @@ let mouseDownX = 0;
 let mouseDownY = 0;
 let lastTouchDistance = 0;
 let lastTouchCenter = { x: 0, y: 0 };
+// 二本指ジェスチャー（Googleマップ風）: 二本指を上下にスライドすると傾き、
+// 指間距離が変わるとピンチズーム、横に動かすとパン。開始直後は判別が
+// つくまで何も適用せず、一度決まったら指を離すまでその操作に固定する。
+let twoFingerGesture = null; // { mode, startCenter, startDistance, startTiltDeg }
+let isMouseTilting = false;
+let mouseTiltStartY = 0;
+let mouseTiltStartDeg = 0;
+
+// 二本指の動きの判別。戻り値は 'pinch' / 'tilt' / 'pan' / null（判別中）。
+function classifyTwoFingerGesture(centerDeltaX, centerDeltaY, distanceDelta) {
+    const absX = Math.abs(centerDeltaX);
+    const absY = Math.abs(centerDeltaY);
+    const absDist = Math.abs(distanceDelta);
+    if (Math.max(absX, absY, absDist) < 10) return null;
+    if (absDist > absY * 0.7 && absDist >= absX) return 'pinch';
+    if (absY >= absX) return 'tilt';
+    return 'pan';
+}
+
+// 上へスライド（deltaY<0）で傾きが増え、下で真上に戻る。約240pxで0〜60度。
+function tiltDegFromDrag(startDeg, deltaY) {
+    return clampMapTiltDeg(startDeg - deltaY * 0.25);
+}
+
+function setMapTiltDeg(value) {
+    mapTiltDeg = clampMapTiltDeg(value);
+    updateMapTiltUI();
+}
 
 // マウス操作用
 let mousePressed = false;
@@ -1487,6 +1515,17 @@ function setupInput() {
         mouseDownY = e.clientY;
         lastMouseX = e.clientX;
         lastMouseY = e.clientY;
+
+        // Ctrl+ドラッグ上下で角度変更（二本指スライドのマウス版）
+        if (e.ctrlKey && e.button === 0) {
+            isMouseTilting = true;
+            isPanning = false;
+            mousePressed = false;
+            mouseTiltStartY = e.clientY;
+            mouseTiltStartDeg = mapTiltDeg;
+            canvas.style.cursor = 'ns-resize';
+            return;
+        }
         
         // パン開始条件: 中クリック、Spaceキー押下、または描画/編集モードではない時
         const isMiddleClick = e.button === 1;
@@ -1505,7 +1544,9 @@ function setupInput() {
     });
 
     canvas.addEventListener('mousemove', e => {
-        if (isPanning) {
+        if (isMouseTilting) {
+            setMapTiltDeg(tiltDegFromDrag(mouseTiltStartDeg, e.clientY - mouseTiltStartY));
+        } else if (isPanning) {
             const dx = e.clientX - lastMouseX;
             const dy = e.clientY - lastMouseY;
             panX += dx;
@@ -1521,7 +1562,10 @@ function setupInput() {
     });
 
     window.addEventListener('mouseup', e => {
-        if (isPanning) {
+        if (isMouseTilting) {
+            isMouseTilting = false;
+            canvas.style.cursor = 'crosshair';
+        } else if (isPanning) {
             isPanning = false;
             canvas.style.cursor = 'crosshair';
             
@@ -1561,6 +1605,12 @@ function setupInput() {
             mousePressed = false;
             lastTouchDistance = getTouchDistance(e);
             lastTouchCenter = getTouchCenter(e);
+            twoFingerGesture = {
+                mode: null,
+                startCenter: { ...lastTouchCenter },
+                startDistance: lastTouchDistance,
+                startTiltDeg: mapTiltDeg
+            };
         }
         e.preventDefault();
     }, { passive: false });
@@ -1581,25 +1631,59 @@ function setupInput() {
         } else if (e.touches.length === 2) {
             const dist = getTouchDistance(e);
             const center = getTouchCenter(e);
-            
-            if (lastTouchDistance > 0) {
-                const factor = dist / lastTouchDistance;
-                const newZoom = clamp(zoomLevel * factor, 0.5, 10.0);
-                
-                const rect = canvas.getBoundingClientRect();
-                const rx = center.x - rect.left - rect.width / 2;
-                const ry = center.y - rect.top - rect.height / 2;
-                
-                panX = rx - (rx - panX) * (newZoom / zoomLevel);
-                panY = ry - (ry - panY) * (newZoom / zoomLevel);
-                zoomLevel = newZoom;
+            if (!twoFingerGesture) {
+                twoFingerGesture = {
+                    mode: null,
+                    startCenter: { ...center },
+                    startDistance: dist,
+                    startTiltDeg: mapTiltDeg
+                };
+                lastTouchDistance = dist;
+                lastTouchCenter = center;
+            } else {
+                if (!twoFingerGesture.mode) {
+                    twoFingerGesture.mode = classifyTwoFingerGesture(
+                        center.x - twoFingerGesture.startCenter.x,
+                        center.y - twoFingerGesture.startCenter.y,
+                        dist - twoFingerGesture.startDistance
+                    );
+                    // 判別がついた時点を基準にし直し、判別中の動きで
+                    // ズーム/パン/傾きが跳ねないようにする
+                    if (twoFingerGesture.mode) {
+                        twoFingerGesture.startCenter = { ...center };
+                        twoFingerGesture.startDistance = dist;
+                        twoFingerGesture.startTiltDeg = mapTiltDeg;
+                        lastTouchDistance = dist;
+                        lastTouchCenter = center;
+                    }
+                } else if (twoFingerGesture.mode === 'tilt') {
+                    setMapTiltDeg(tiltDegFromDrag(
+                        twoFingerGesture.startTiltDeg,
+                        center.y - twoFingerGesture.startCenter.y
+                    ));
+                    lastTouchDistance = dist;
+                    lastTouchCenter = center;
+                } else {
+                    if (twoFingerGesture.mode === 'pinch' && lastTouchDistance > 0) {
+                        const factor = dist / lastTouchDistance;
+                        const newZoom = clamp(zoomLevel * factor, 0.5, 10.0);
+
+                        const rect = canvas.getBoundingClientRect();
+                        const rx = center.x - rect.left - rect.width / 2;
+                        const ry = center.y - rect.top - rect.height / 2;
+
+                        panX = rx - (rx - panX) * (newZoom / zoomLevel);
+                        panY = ry - (ry - panY) * (newZoom / zoomLevel);
+                        zoomLevel = newZoom;
+                    }
+
+                    panX += (center.x - lastTouchCenter.x);
+                    panY += (center.y - lastTouchCenter.y);
+
+                    lastTouchDistance = dist;
+                    lastTouchCenter = center;
+                }
             }
-            
-            panX += (center.x - lastTouchCenter.x);
-            panY += (center.y - lastTouchCenter.y);
-            
-            lastTouchDistance = dist;
-            lastTouchCenter = center;
         }
         e.preventDefault();
     }, { passive: false });
@@ -1623,6 +1707,14 @@ function setupInput() {
             }
         }
         lastTouchDistance = 0;
+        if (!e.touches || e.touches.length < 2) twoFingerGesture = null;
+    });
+
+    canvas.addEventListener('touchcancel', () => {
+        isPanning = false;
+        mousePressed = false;
+        lastTouchDistance = 0;
+        twoFingerGesture = null;
     });
 
     // 右クリックメニュー無効化
@@ -1976,8 +2068,7 @@ function setupInput() {
     const mapTiltSlider = document.getElementById('map-tilt');
     if (mapTiltSlider) {
         mapTiltSlider.addEventListener('input', (e) => {
-            mapTiltDeg = clampMapTiltDeg(parseFloat(e.target.value));
-            updateMapTiltUI();
+            setMapTiltDeg(parseFloat(e.target.value));
         });
     }
     updateMapTiltUI();
