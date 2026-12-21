@@ -89,8 +89,14 @@ function getNationSuffix(n) {
         suffix = ["軍事政権", "軍政国", "軍部統治国"][variant % 3];
     } else if (n.sysDetailed && (n.sysDetailed.includes('神権') || n.sovereign === '宗教指導者')) {
         suffix = ["神聖国", "神権国", "聖座国", "神政国"][variant % 4];
-    } else if (n.sovereign === '貴族議会') {
+    } else if (n.sysDetailed === '貴族寡頭制' || n.sovereign === '貴族議会') {
         suffix = "貴族共和国";
+    } else if (n.sysDetailed === '部族連合制') {
+        suffix = "部族連合";
+    } else if (n.sysDetailed === '一党優位制') {
+        suffix = "共和国";
+    } else if (n.sysDetailed === '指導者崇拝体制') {
+        suffix = "独裁国";
     } else if (n.sysBroad === '民主主義') {
         suffix = ["共和国", "共和国", "民主共和国", "自由共和国"][variant % 4];
         if (n.stateStruct === '連邦国家') suffix = variant % 3 === 0 ? "連邦" : "連邦共和国";
@@ -122,17 +128,137 @@ const POLITICAL_SYSTEMS = {
     ECONOMIC: ['自由放任主義', '社会的市場経済', '混合経済', '計画経済', '統制経済', '協同組合主義', '重商主義', '農本主義'],
     BROAD: ['民主主義', '権威主義', '全体主義'],
     DETAILED: {
-        '民主主義': ['議院内閣制', '大統領制', '半大統領制', '二元代表制'],
-        '権威主義': ['絶対君主制', '立憲君主制', '軍事評議会制', '選挙君主制', '個人独裁制'],
-        '全体主義': ['一党独裁制', '神権政治', '前衛党独裁', '軍事独裁制']
+        '民主主義': ['議院内閣制', '大統領制', '半大統領制', '二元代表制', '直接民主制'],
+        '権威主義': ['絶対君主制', '立憲君主制', '軍事評議会制', '選挙君主制', '個人独裁制', '貴族寡頭制', '部族連合制', '一党優位制'],
+        '全体主義': ['一党独裁制', '神権政治', '前衛党独裁', '軍事独裁制', '指導者崇拝体制']
     },
     STRUCTURE: ['単一国家', '連邦国家', '国家連合'],
     SOVEREIGN: {
         '民主主義': ['国民'],
-        '権威主義': ['君主', '独裁者', '軍部', '貴族議会'],
+        '権威主義': ['君主', '独裁者', '軍部', '貴族議会', '部族長会議', '党'],
         '全体主義': ['党', '宗教指導者', '独裁者']
     }
 };
+
+// 詳細政体ごとの性格。安定・戦争・外交・経済・改革のしやすさが
+// 政体名だけでなく実際の挙動にも表れるようにするための係数表。
+// term は指導者の任期（年）。0 は世襲・終身で、交代は死去等による。
+const REGIME_PROFILES = {
+    '議院内閣制':     { gov: 62, drift: 0.55, war: 0.65, diplomacy: 1.15, economy: 1.08, repression: 0.15, reform: 0.90, succession: 0.10, term: 4 },
+    '大統領制':       { gov: 58, drift: 0.45, war: 0.85, diplomacy: 1.00, economy: 1.05, repression: 0.20, reform: 0.75, succession: 0.25, term: 4 },
+    '半大統領制':     { gov: 56, drift: 0.40, war: 0.90, diplomacy: 1.00, economy: 1.02, repression: 0.30, reform: 0.65, succession: 0.35, term: 5 },
+    '二元代表制':     { gov: 55, drift: 0.42, war: 0.80, diplomacy: 1.05, economy: 1.00, repression: 0.25, reform: 0.70, succession: 0.30, term: 4 },
+    '直接民主制':     { gov: 60, drift: 0.50, war: 0.50, diplomacy: 1.10, economy: 0.98, repression: 0.05, reform: 1.00, succession: 0.05, term: 2 },
+    '絶対君主制':     { gov: 48, drift: 0.25, war: 1.15, diplomacy: 0.85, economy: 0.92, repression: 0.75, reform: 0.25, succession: 0.80, term: 0 },
+    '立憲君主制':     { gov: 60, drift: 0.55, war: 0.70, diplomacy: 1.10, economy: 1.05, repression: 0.30, reform: 0.80, succession: 0.35, term: 0 },
+    '軍事評議会制':   { gov: 52, drift: 0.10, war: 1.35, diplomacy: 0.70, economy: 0.90, repression: 0.85, reform: 0.20, succession: 0.70, term: 6 },
+    '選挙君主制':     { gov: 50, drift: 0.30, war: 1.00, diplomacy: 0.90, economy: 0.95, repression: 0.55, reform: 0.45, succession: 0.90, term: 0 },
+    '個人独裁制':     { gov: 45, drift: 0.05, war: 1.25, diplomacy: 0.65, economy: 0.88, repression: 0.95, reform: 0.10, succession: 1.00, term: 0 },
+    '貴族寡頭制':     { gov: 50, drift: 0.30, war: 0.90, diplomacy: 0.90, economy: 0.94, repression: 0.60, reform: 0.40, succession: 0.50, term: 8 },
+    '部族連合制':     { gov: 42, drift: 0.20, war: 0.95, diplomacy: 0.80, economy: 0.85, repression: 0.45, reform: 0.35, succession: 0.75, term: 6 },
+    '一党優位制':     { gov: 55, drift: 0.35, war: 0.95, diplomacy: 0.85, economy: 1.00, repression: 0.70, reform: 0.35, succession: 0.55, term: 5 },
+    '一党独裁制':     { gov: 62, drift: 0.20, war: 1.10, diplomacy: 0.75, economy: 0.92, repression: 1.00, reform: 0.15, succession: 0.80, term: 0 },
+    '神権政治':       { gov: 55, drift: 0.30, war: 1.05, diplomacy: 0.70, economy: 0.88, repression: 0.90, reform: 0.10, succession: 0.60, term: 0 },
+    '前衛党独裁':     { gov: 66, drift: 0.25, war: 1.15, diplomacy: 0.70, economy: 0.90, repression: 1.00, reform: 0.10, succession: 0.85, term: 0 },
+    '軍事独裁制':     { gov: 54, drift: 0.05, war: 1.45, diplomacy: 0.60, economy: 0.86, repression: 1.00, reform: 0.05, succession: 0.90, term: 0 },
+    '指導者崇拝体制': { gov: 50, drift: 0.10, war: 1.30, diplomacy: 0.55, economy: 0.84, repression: 1.00, reform: 0.05, succession: 1.00, term: 0 },
+    '革命政府':       { gov: 40, drift: -0.20, war: 1.20, diplomacy: 0.70, economy: 0.80, repression: 0.80, reform: 0.60, succession: 0.80, term: 3 },
+    '臨時政府':       { gov: 45, drift: 0.00, war: 0.80, diplomacy: 0.90, economy: 0.88, repression: 0.40, reform: 0.90, succession: 0.50, term: 2 },
+    '正統政府':       { gov: 42, drift: -0.10, war: 1.10, diplomacy: 0.75, economy: 0.82, repression: 0.70, reform: 0.30, succession: 0.80, term: 3 },
+    '暫定政府':       { gov: 43, drift: -0.05, war: 0.90, diplomacy: 0.85, economy: 0.85, repression: 0.50, reform: 0.80, succession: 0.60, term: 2 },
+    '暫定統治機構':   { gov: 44, drift: -0.05, war: 0.85, diplomacy: 0.85, economy: 0.86, repression: 0.55, reform: 0.70, succession: 0.60, term: 2 }
+};
+const REGIME_FALLBACK = {
+    '民主主義': REGIME_PROFILES['議院内閣制'],
+    '権威主義': REGIME_PROFILES['絶対君主制'],
+    '全体主義': REGIME_PROFILES['一党独裁制']
+};
+function getRegimeProfile(n) {
+    return REGIME_PROFILES[n && n.sysDetailed] || REGIME_FALLBACK[n && n.sysBroad] || REGIME_PROFILES['絶対君主制'];
+}
+function defaultFactions(n) {
+    // 国内派閥の影響力（合計100）。改革派・保守派・軍部・民衆。
+    if (n.sysBroad === '民主主義') return { reform: 35, conservative: 30, military: 10, populace: 25 };
+    if (n.sysBroad === '全体主義') return { reform: 8, conservative: 37, military: 30, populace: 25 };
+    if ((n.sysDetailed || '').includes('軍事')) return { reform: 10, conservative: 25, military: 45, populace: 20 };
+    if ((n.sysDetailed || '').includes('君主')) return { reform: 15, conservative: 45, military: 20, populace: 20 };
+    return { reform: 18, conservative: 34, military: 23, populace: 25 };
+}
+function normalizeFactions(value, n) {
+    const base = defaultFactions(n);
+    const f = {};
+    let total = 0;
+    for (const key of ['reform', 'conservative', 'military', 'populace']) {
+        const v = value && Number.isFinite(value[key]) ? Math.max(0, value[key]) : base[key];
+        f[key] = v; total += v;
+    }
+    if (total <= 0) return base;
+    for (const key of Object.keys(f)) f[key] = f[key] / total * 100;
+    return f;
+}
+// 旧セーブ・新規建国のどちらでも政治状態が揃うようにする。
+// 未知の詳細政体は大枠の代表政体へ写像する（革命政府・臨時政府は維持）。
+function ensurePoliticalState(n) {
+    if (!REGIME_PROFILES[n.sysDetailed]) {
+        n.sysDetailed = n.sysBroad === '民主主義' ? '議院内閣制'
+            : n.sysBroad === '全体主義' ? '一党独裁制' : '絶対君主制';
+        n.govType = n.sysDetailed;
+    }
+    const profile = getRegimeProfile(n);
+    if (!Number.isFinite(n.legitimacy)) n.legitimacy = 45 + profile.gov * 0.4;
+    n.legitimacy = clamp(n.legitimacy, 0, 100);
+    if (!Number.isFinite(n.regimeSupport)) n.regimeSupport = 40 + profile.gov * 0.3;
+    n.regimeSupport = clamp(n.regimeSupport, 0, 100);
+    if (!Number.isFinite(n.regimeSince) || n.regimeSince <= 0) n.regimeSince = year;
+    if (!Number.isFinite(n.leaderSince) || n.leaderSince <= 0) {
+        const span = profile.term > 0 ? profile.term : 25;
+        n.leaderSince = year - Math.floor(Math.random() * span);
+    }
+    if (!Number.isFinite(n.dynastyGeneration)) n.dynastyGeneration = 1;
+    n.factions = normalizeFactions(n.factions, n);
+    return n;
+}
+// 政体遷移の共通処理。名前・派閥・正統性・外交方針を一括で揃える。
+function applyRegimeChange(n, broad, detailed, sovereign, options = {}) {
+    const oldName = n.name;
+    const oldGov = n.sysDetailed;
+    const inheritedBaseName = n.baseName;
+    n.sysBroad = broad;
+    n.sysDetailed = detailed;
+    n.sovereign = sovereign;
+    n.govType = detailed;
+    n.regimeSince = year;
+    n.leaderSince = year;
+    if (options.ecoIdeology) n.ecoIdeology = options.ecoIdeology;
+    if (Number.isFinite(options.stabilityDelta)) {
+        n.stability = clamp(n.stability + options.stabilityDelta, 0, 100);
+    }
+    const profile = getRegimeProfile(n);
+    n.legitimacy = clamp((Number.isFinite(n.legitimacy) ? n.legitimacy : 50)
+        + (options.legitimacyDelta ?? -10) + profile.reform * 5, 0, 100);
+    n.regimeSupport = clamp(35 + profile.gov * 0.35 + (options.supportDelta ?? 0), 0, 100);
+    n.factions = normalizeFactions(options.factions || defaultFactions(n), n);
+    if (broad === '民主主義' && (!n.parties || n.parties.length === 0) && typeof n.generateParties === 'function') {
+        n.generateParties();
+    }
+    n.aiDoctrine = n.isGrandEmpire ? 'AGGRESSIVE'
+        : (broad === '民主主義' || detailed === '立憲君主制' ? 'DIPLOMATIC'
+            : (detailed.includes('軍事') || sovereign === '軍部' ? 'AGGRESSIVE' : 'BALANCED'));
+    if (isFixedProperNamesEnabled && inheritedBaseName) n.baseName = inheritedBaseName;
+    n.updateName();
+    return { oldName, oldGov };
+}
+// 外交関係のある国の中で、指定した大枠が占める割合（思想の伝播用）。
+function regimeExposureShare(n, broad) {
+    let total = 0, match = 0;
+    for (const other of nations) {
+        if (other.isDead || other.id === n.id) continue;
+        if (n.relations && n.relations[other.id] === undefined && !n.allies.includes(other.id)) continue;
+        total++;
+        if (other.sysBroad === broad) match++;
+    }
+    return total > 0 ? match / total : 0;
+}
 
 // 国家ごとに生成される、整合性付きの政策ツリー。
 // 完全なランダム列ではなく「国家特性に合うテーマ」→「前提を満たす分岐」→「効果」の順で作る。
@@ -287,6 +413,12 @@ function generatePoliticalSystem(currentTech) {
     if (!isSocialismSprouted && broad === '全体主義') {
         details = details.filter(d => d !== '前衛党独裁');
     }
+    // 時代に合わない政体は出さない。部族・貴族は前近代、一党優位と
+    // 指導者崇拝は近代以降、直接民主制は高度な統治技術が前提。
+    if (currentTech >= 3) details = details.filter(d => d !== '部族連合制');
+    if (currentTech >= 4) details = details.filter(d => d !== '貴族寡頭制');
+    if (currentTech < 2) details = details.filter(d => d !== '一党優位制' && d !== '指導者崇拝体制');
+    if (currentTech < 3) details = details.filter(d => d !== '直接民主制');
     const detailed = details[Math.floor(Math.random() * details.length)];
     
     // 3. Sovereign
@@ -298,6 +430,14 @@ function generatePoliticalSystem(currentTech) {
         sovereigns = ['軍部', '独裁者'];
     } else if (detailed.includes('神権')) {
         sovereigns = ['宗教指導者', '神'];
+    } else if (detailed === '貴族寡頭制') {
+        sovereigns = ['貴族議会'];
+    } else if (detailed === '部族連合制') {
+        sovereigns = ['部族長会議'];
+    } else if (detailed.includes('一党') || detailed.includes('前衛党')) {
+        sovereigns = ['党'];
+    } else if (detailed === '指導者崇拝体制' || detailed === '個人独裁制') {
+        sovereigns = ['独裁者'];
     }
     const sovereign = sovereigns[Math.floor(Math.random() * sovereigns.length)];
 
@@ -3264,9 +3404,10 @@ class Nation {
 
         this.updateName();
         this.stability = 100;
-        this.governance = (this.sysBroad === '民主主義' ? 60 : (this.sysBroad === '全体主義' ? 70 : 50)) + (this.tech * 5);
-        this.unrest = 0;
         this.leader = this.generateLeaderName();
+        ensurePoliticalState(this);
+        this.governance = clamp(getRegimeProfile(this).gov + (this.tech * 5) + this.legitimacy * 0.08, 0, 100);
+        this.unrest = 0;
         
         // Military
         const soldierRatio = this.isGrandEmpire ? 0.5 : 0.1;
@@ -5423,8 +5564,32 @@ function renderMap() {
 function handlePolitics(n) {
     if (n.isDead) return;
 
-    // 統治安定度の更新 (技術や体制の変化を反映)
-    n.governance = (n.sysBroad === '民主主義' ? 60 : (n.sysBroad === '全体主義' ? 70 : 50)) + (n.tech * 5);
+    ensurePoliticalState(n);
+    const profile = getRegimeProfile(n);
+    // 統治安定度は詳細政体の性格・技術・正統性で決まる。
+    n.governance = clamp(profile.gov + (n.tech * 5) + n.legitimacy * 0.08, 0, 100);
+
+    // 体制支持率・正統性・国内派閥の年次更新。
+    // 支持は安定と統治で回復し、戦争と抑圧で削れる。正統性は支持より
+    // ゆっくり動き、反乱・政変の起きやすさに効く。
+    {
+        const atWar = n.atWarWith.length > 0;
+        const supportTarget = clamp(30 + n.stability * 0.38 + n.governance * 0.16
+            - (atWar ? 10 : 0) - profile.repression * 8, 2, 96);
+        n.regimeSupport = clamp(n.regimeSupport + (supportTarget - n.regimeSupport) * 0.08
+            + (Math.random() - 0.5) * 1.2, 0, 100);
+        const legitimacyTarget = clamp(n.regimeSupport * 0.62 + n.governance * 0.38
+            - profile.repression * 9, 2, 98);
+        n.legitimacy = clamp(n.legitimacy + (legitimacyTarget - n.legitimacy) * 0.05, 0, 100);
+        const demoShare = regimeExposureShare(n, '民主主義');
+        const f = n.factions;
+        f.reform += (n.tech * 0.10) + demoShare * 0.55 + (n.regimeSupport < 40 ? 0.30 : -0.05);
+        f.conservative += (n.stability > 70 ? 0.22 : -0.12)
+            + ((n.sysDetailed.includes('君主') || n.sysDetailed === '神権政治') ? 0.18 : 0);
+        f.military += atWar ? 0.55 : -0.18;
+        f.populace += (n.stability < 50 ? 0.45 : -0.08) + (atWar ? 0.20 : 0);
+        n.factions = normalizeFactions(f, n);
+    }
 
     // 傀儡国の独立判定
     if (n.isPuppet) {
@@ -5458,18 +5623,40 @@ function handlePolitics(n) {
         }
     }
 
-    // 指導者の交代
-    if (Math.random() < 0.005) {
+    // 指導者の交代。任期制は任期満了で選挙・交代し、世襲・終身は
+    // 在任が長いほど死去・退位の確率が上がる。
+    const tenure = Math.max(0, year - n.leaderSince);
+    const leaderChangeChance = profile.term > 0
+        ? (tenure >= profile.term ? 0.85 : 0.004)
+        : Math.min(0.06, 0.012 + Math.max(0, tenure - 15) * 0.0015);
+    if (Math.random() < leaderChangeChance) {
         const oldLeader = n.leader;
         n.leader = n.generateLeaderName();
-        let stabChange = Math.floor(Math.random() * 30) - 20; // -20 to +10
-        // 大統領制は指導者交代時の安定度低下が大きい
-        if (n.sysDetailed === "大統領制") {
-            stabChange -= 15;
+        n.leaderSince = year;
+        const isElection = profile.term > 0 && tenure >= profile.term;
+        if ((n.sysDetailed.includes('君主') || n.sovereign === '君主')) n.dynastyGeneration++;
+        if (n.sysBroad === '民主主義' && n.parties && n.parties.length > 0) {
+            const largest = n.parties.reduce((a, b) => a.support > b.support ? a : b);
+            n.leaderParty = largest.name;
         }
+        // 継承リスクの高い政体ほど交代時の動揺が大きい。選挙は小さい。
+        let stabChange = isElection
+            ? Math.floor(Math.random() * 8) - 3
+            : Math.floor(Math.random() * 16 - 6 - profile.succession * 16
+                + n.legitimacy * 0.06);
+        if (n.sysDetailed === "大統領制" && !isElection) stabChange -= 8;
         n.stability = clamp(n.stability + stabChange, 0, 100);
-        log(`${n.name}の指導者が${oldLeader}から${n.leader}に交代しました。(安定度: ${stabChange > 0 ? "+" : ""}${stabChange})`, "log-info");
+        const how = isElection ? '選挙・任期満了により' : '死去・退位により';
+        log(`${n.name}の指導者が${how}${oldLeader}から${n.leader}に交代しました。(安定度: ${stabChange > 0 ? "+" : ""}${stabChange})`, "log-info");
         n.addHistory(`指導者交代: ${oldLeader} -> ${n.leader}`);
+
+        // 継承危機: 世襲・個人支配の大国では、交代が内戦の引き金になる。
+        if (!isElection && profile.succession >= 0.75 && n.stability < 45
+            && n.tiles.length >= 25 && n.cities.length >= 2
+            && activeScenario !== 'TOTALLER_KRIEG'
+            && Math.random() < profile.succession * 0.22) {
+            triggerSuccessionCivilWar(n);
+        }
 
         // Grand Empire or Large Socialist Nation Succession Crisis
         const isLargeSocialist = n.isSocialist() && n.tiles.length >= 40;
@@ -5508,18 +5695,20 @@ function handlePolitics(n) {
         log(`${n.name}: ${event.msg} (安定度: ${event.stab})`, "log-war");
     }
 
-    // 安定度の自然変動
+    // 安定度の自然変動。政体の性格と体制支持率で回復・疲弊が変わる。
     if (n.atWarWith.length > 0) {
-        // 民主主義は戦争疲弊が少ない
-    const stabLoss = ((n.sysBroad === '民主主義') ? 0.2 : 0.4) * (isIsolationistNation(n) ? 0.35 : 1);
+        const stabLoss = 0.34 * profile.war * (isIsolationistNation(n) ? 0.35 : 1)
+            * (n.regimeSupport > 65 ? 0.7 : 1);
         n.stability -= stabLoss;
     } else {
-        n.stability = Math.min(100, n.stability + 0.5);
+        n.stability = Math.min(100, n.stability
+            + profile.drift * (0.55 + n.regimeSupport / 90));
     }
+    n.stability = clamp(n.stability, 0, 100);
 
-    // 不満度の更新
-    // 統治安定度(Governance)が不満を緩和する
-    n.unrest = Math.max(0, 100 - n.stability - (n.governance / 2));
+    // 不満度は安定・統治に加え、正統性の低さと抑圧でも増える。
+    n.unrest = clamp(100 - n.stability - (n.governance / 2)
+        - n.legitimacy * 0.15 + profile.repression * 5, 0, 100);
 
     // 都市ごとの不満度更新
     n.cities.forEach((city, idx) => {
@@ -5550,8 +5739,13 @@ function handlePolitics(n) {
             // 共和制(民主主義)の国は反乱確率を極端に下げる (0.005 -> 0.00005)
             // また、必要な不満度も引き上げる (75 -> 90)
             let rebelChance = (n.sysBroad === '民主主義') ? 0.00005 : 0.005;
+            // 正統性が高いほど反乱は起きにくく、抑圧は表面化を遅らせる。
+            rebelChance *= Math.max(0.25, 1.45 - n.legitimacy / 90)
+                * (1 - profile.repression * 0.45)
+                * (0.7 + n.factions.populace / 60);
             if (isIsolationistNation(n)) rebelChance *= 0.1;
             let unrestThreshold = (n.sysBroad === '民主主義') ? 90 : 75;
+            unrestThreshold -= (50 - n.legitimacy) * 0.15;
             if (isIsolationistNation(n)) unrestThreshold = Math.min(100, unrestThreshold + 10);
 
             if (activeScenario === 'QUIET_SPARKS') {
@@ -5580,9 +5774,12 @@ function handlePolitics(n) {
         triggerCityRebellion(n, rebellingCities);
     }
 
-    // 政変の判定
+    // 政変の判定。軍部派閥が強く正統性が低いほど起きやすい。
     let coupThreshold = (n.sysBroad === '民主主義') ? 40 : 50; // 民主制は崩壊しにくい
+    coupThreshold += (n.factions.military - 25) * 0.18 - (n.legitimacy - 55) * 0.12;
     let coupChance = (n.sysBroad === '民主主義') ? 0.0005 : 0.002;
+    coupChance *= Math.max(0.2, 1.5 - n.legitimacy / 80)
+        * (0.65 + n.factions.military / 55);
     if (isIsolationistNation(n)) coupChance *= 0.2;
     if (isIsolationistNation(n)) coupThreshold -= 10;
 
@@ -5599,16 +5796,22 @@ function handlePolitics(n) {
         const oldGov = n.sysDetailed;
         const inheritedBaseName = n.baseName;
         
-        // 権威主義または軍事政権へ移行
-        n.sysBroad = '権威主義';
-        n.sysDetailed = (Math.random() > 0.5) ? "個人独裁制" : "軍事評議会制";
-        n.sovereign = (n.sysDetailed === '軍事評議会制') ? '軍部' : '独裁者';
-        n.govType = n.sysDetailed;
-
-        // 政変では国家の固有名詞（地域名）を変えず、体制名だけを更新する。
-        if (isFixedProperNamesEnabled && inheritedBaseName) n.baseName = inheritedBaseName;
-        n.updateName();
-        n.stability = Math.max(0, n.stability - 30);
+        // 政変の行き先は国内派閥で決まる。改革派が強ければ臨時政府を
+        // 経て民主化へ、軍部が強ければ軍事政権、前近代なら貴族の台頭。
+        let nextDetailed, nextSovereign;
+        if (isDemocracyAwakened && n.factions.reform >= 32 && Math.random() < 0.55) {
+            nextDetailed = '臨時政府'; nextSovereign = '国民';
+        } else if (n.tech < 2 && n.factions.conservative >= 38 && Math.random() < 0.4) {
+            nextDetailed = '貴族寡頭制'; nextSovereign = '貴族議会';
+        } else if (n.tech >= 2 && Math.random() < 0.22) {
+            nextDetailed = '一党優位制'; nextSovereign = '党';
+        } else if (n.factions.military >= 32 || Math.random() > 0.5) {
+            nextDetailed = '軍事評議会制'; nextSovereign = '軍部';
+        } else {
+            nextDetailed = '個人独裁制'; nextSovereign = '独裁者';
+        }
+        applyRegimeChange(n, '権威主義', nextDetailed, nextSovereign,
+            { stabilityDelta: -30, legitimacyDelta: -18 });
         log(`${oldName}で政変が発生！ ${oldGov}から${n.sysDetailed}へ体制が変わり、${n.name}となりました。`, "log-war");
         n.addHistory(`政変: ${oldGov} -> ${n.sysDetailed} (${oldName} -> ${n.name})`);
 
@@ -5616,26 +5819,92 @@ function handlePolitics(n) {
         settleWarsAfterCoup(n);
     }
 
-    // 民主制への移行
-    const demoChance = isDemocracyDefeated ? 0.00005 : 0.001;
-    if (isDemocracyAwakened && n.sysBroad !== '民主主義' && n.tech >= 3 && n.stability > 80 && Math.random() < demoChance) {
-        // 徹底抗戦モードの枢軸国は民主化しない
+    // 民主制への移行。改革派の強さ・周辺民主国の割合（民主化の波）・
+    // 政体の改革しやすさで確率と必要な安定度が変わる。
+    const demoShare = regimeExposureShare(n, '民主主義');
+    const demoBase = isDemocracyDefeated ? 0.00005 : 0.001;
+    const demoChance = Math.min(0.012, demoBase
+        * (0.35 + n.factions.reform / 22)
+        * (1 + demoShare * 2.2)
+        * (0.35 + profile.reform)
+        * (n.tech >= 4 ? 1.5 : 1));
+    const demoStabilityNeed = demoShare >= 0.4 ? 68 : 80;
+    if (isDemocracyAwakened && n.sysBroad !== '民主主義' && n.tech >= 3
+        && n.stability > demoStabilityNeed && Math.random() < demoChance) {
         if (activeScenario === 'TOTALLER_KRIEG' && n.name === '枢軸国') return;
-
         const oldName = n.name;
-        const inheritedBaseName = n.baseName;
-        
-        n.sysBroad = '民主主義';
-        n.sysDetailed = (Math.random() < 0.5) ? "議院内閣制" : "大統領制";
-        n.sovereign = '国民';
-        n.ecoIdeology = (Math.random() < 0.5) ? '自由放任主義' : '混合経済';
-        n.govType = n.sysDetailed;
-
+        const roll = Math.random();
+        const nextDetailed = n.tech >= 4 && roll < 0.08 ? '直接民主制'
+            : roll < 0.48 ? '議院内閣制'
+            : roll < 0.72 ? '大統領制'
+            : roll < 0.88 ? '半大統領制' : '二元代表制';
         n.regimeNumber++;
-        if (isFixedProperNamesEnabled && inheritedBaseName) n.baseName = inheritedBaseName;
-        n.updateName();
+        applyRegimeChange(n, '民主主義', nextDetailed, '国民', {
+            ecoIdeology: Math.random() < 0.5 ? '自由放任主義' : '混合経済',
+            stabilityDelta: 3, legitimacyDelta: 12, supportDelta: 8
+        });
         log(`${oldName}は近代化に伴い民主化し、${n.name}となりました。`, "log-peace");
         n.addHistory(`民主化: ${oldName} -> ${n.name}`);
+    }
+
+    // 段階的改革。安定した権威主義国が、革命でなく制度改革で
+    // 立憲化・寡頭化・一党優位化へ進む経路。民主主義の目覚め前は
+    // 立憲君主制には進めない（島国の先行立憲化だけが例外）。
+    if (n.sysBroad === '権威主義' && n.tech >= 2 && n.stability > 65
+        && n.factions.reform >= 26
+        && Math.random() < 0.0016 * (0.4 + profile.reform) * (n.factions.reform / 30)) {
+        const reformMap = {
+            '絶対君主制': isDemocracyAwakened ? ['立憲君主制', '君主'] : ['選挙君主制', '君主'],
+            '選挙君主制': isDemocracyAwakened ? ['立憲君主制', '君主'] : null,
+            '貴族寡頭制': isDemocracyAwakened ? ['立憲君主制', '君主'] : ['選挙君主制', '君主'],
+            '部族連合制': ['貴族寡頭制', '貴族議会'],
+            '個人独裁制': ['一党優位制', '党'],
+            '軍事評議会制': ['一党優位制', '党']
+        };
+        const next = reformMap[n.sysDetailed];
+        if (next) {
+            const oldName = n.name;
+            const oldGov = n.sysDetailed;
+            applyRegimeChange(n, '権威主義', next[0], next[1],
+                { stabilityDelta: 2, legitimacyDelta: 8, supportDelta: 5 });
+            log(`${oldName}で政治改革が進み、${oldGov}から${next[0]}へ移行しました。`, "log-peace");
+            n.addHistory(`政治改革: ${oldGov} -> ${next[0]} (${oldName} -> ${n.name})`);
+        }
+    }
+
+    // 民主主義の後退（反動）。不安定・低支持・軍部台頭で民主制が崩れる。
+    if (n.sysBroad === '民主主義' && (n.stability < 45 || n.regimeSupport < 30)
+        && Math.random() < 0.0012 * (0.6 + n.factions.military / 40)
+            * (n.atWarWith.length > 0 ? 1.8 : 1)) {
+        if (!(activeScenario === 'TOTALLER_KRIEG' && n.name === '連合国')) {
+            const oldName = n.name;
+            const oldGov = n.sysDetailed;
+            const militaryTakeover = n.factions.military >= 34;
+            applyRegimeChange(n, '権威主義',
+                militaryTakeover ? '軍事評議会制' : '一党優位制',
+                militaryTakeover ? '軍部' : '党',
+                { stabilityDelta: -12, legitimacyDelta: -15 });
+            log(`${oldName}で民主主義が後退し、${oldGov}から${n.sysDetailed}へ移行しました。`, "log-war");
+            n.addHistory(`民主主義の後退: ${oldGov} -> ${n.sysDetailed} (${oldName} -> ${n.name})`);
+        }
+    }
+
+    // 臨時・革命政府の定着。数年で民主制か権威主義へ落ち着く。
+    if (['臨時政府', '革命政府', '暫定政府', '暫定統治機構'].includes(n.sysDetailed)
+        && year - n.regimeSince >= 2 && Math.random() < 0.30) {
+        const oldName = n.name;
+        if (isDemocracyAwakened && n.factions.reform >= n.factions.military) {
+            n.regimeNumber++;
+            applyRegimeChange(n, '民主主義', '議院内閣制', '国民',
+                { stabilityDelta: 5, legitimacyDelta: 10 });
+            log(`${oldName}の臨時体制が終わり、民主制の${n.name}が成立しました。`, "log-peace");
+            n.addHistory(`臨時政府から民主化: ${oldName} -> ${n.name}`);
+        } else {
+            applyRegimeChange(n, '権威主義', '一党優位制', '党',
+                { stabilityDelta: -5, legitimacyDelta: -5 });
+            log(`${oldName}の臨時体制は権威主義の${n.name}へ固まりました。`, "log-war");
+            n.addHistory(`臨時政府の権威主義化: ${oldName} -> ${n.name}`);
+        }
     }
 
     // 孤立主義の島国の先行立憲化・共和化
@@ -5693,24 +5962,29 @@ function handlePolitics(n) {
     }
 
     // 社会主義への移行
-    const socChance = isSocialismDefeated ? 0.00005 : 0.001;
+    const socChance = (isSocialismDefeated ? 0.00005 : 0.001)
+        * (0.4 + n.factions.populace / 28) * Math.max(0.3, 1.5 - n.legitimacy / 75);
     if (isSocialismSprouted && n.sysDetailed !== '前衛党独裁' && n.tech >= 2 && n.stability < 40 && Math.random() < socChance) {
         // 徹底抗戦モードの枢軸国・連合国は革命不可
         if (activeScenario === 'TOTALLER_KRIEG' && (n.name === '枢軸国' || n.name === '連合国')) return;
 
         const oldName = n.name;
-        const inheritedBaseName = n.baseName;
-        n.sysBroad = '全体主義';
-        n.sysDetailed = '前衛党独裁';
-        n.sovereign = '党';
-        n.ecoIdeology = '計画経済';
-        n.govType = n.sysDetailed;
-
-        n.stability = Math.min(100, n.stability + 30);
-        if (isFixedProperNamesEnabled && inheritedBaseName) n.baseName = inheritedBaseName;
-        n.updateName();
+        applyRegimeChange(n, '全体主義', '前衛党独裁', '党', {
+            ecoIdeology: '計画経済', stabilityDelta: 30, legitimacyDelta: 5
+        });
         log(`${oldName}で社会主義革命が発生し、${n.name}となりました。`, "log-war");
         n.addHistory(`社会主義革命: ${oldName} -> ${n.name}`);
+    }
+
+    // 神権革命。前近代で保守派が強く正統性が崩れた国では、宗教勢力が
+    // 権力を握ることがある。
+    if (n.sysDetailed !== '神権政治' && n.tech < 3 && n.stability < 38
+        && n.factions.conservative >= 36 && Math.random() < 0.0006) {
+        const oldName = n.name;
+        applyRegimeChange(n, '全体主義', '神権政治', '宗教指導者',
+            { stabilityDelta: 12, legitimacyDelta: 0 });
+        log(`${oldName}で宗教勢力が台頭し、神権政治の${n.name}となりました。`, "log-war");
+        n.addHistory(`神権革命: ${oldName} -> ${n.name}`);
     }
 
     // 平和的独立 (低確率)
@@ -7149,7 +7423,8 @@ function simulateTick() {
         
         // GDP成長: 工業力と人口、技術（人口依存度を下げる）
         const domesticBonus = isIsolationistNation(n) ? 1.75 : 1;
-        n.gdp += ((n.industry * 2) + (n.pop * 0.002) * (1 + n.tech)) * domesticBonus;
+        n.gdp += ((n.industry * 2) + (n.pop * 0.002) * (1 + n.tech)) * domesticBonus
+            * getRegimeProfile(n).economy;
         if (isIsolationistNation(n)) {
             n.industry += 0.25;
             n.stability = Math.min(100, n.stability + 0.12);
@@ -7533,8 +7808,11 @@ function simulateTick() {
         if (n.religion === target.religion) change += isMegaNations ? 1.5 : 5;
         else change -= isMegaNations ? 1.5 : 5;
 
-        // 政治体制が同じなら親近感
+        // 政治体制が同じなら親近感。詳細政体まで同じならさらに。
         if (n.sysBroad === target.sysBroad) change += isMegaNations ? 1 : 3;
+        if (n.sysDetailed === target.sysDetailed) change += isMegaNations ? 0.5 : 1.5;
+        // 政体の外交傾向（民主・立憲は開かれ、軍事・崇拝体制は閉じる）
+        change += (getRegimeProfile(n).diplomacy - 1) * (isMegaNations ? 1 : 2);
 
         // 同じ国際機構に加盟していれば親近感
         const sameOrg = organizations.some(org =>
@@ -7601,6 +7879,8 @@ function simulateTick() {
         }
         
         let warThreshold = isDefensiveNation(n) ? -85 : -50;
+        // 政体の戦争傾向。軍事政権は開戦の敷居が低く、民主制は高い。
+        warThreshold += (getRegimeProfile(n).war - 1) * 10;
         if (isDefensiveNation(n) && !isNeighbor(n, target)) warThreshold = -95;
         let isColdWar = false;
 
@@ -7648,7 +7928,7 @@ function simulateTick() {
 
         // 野心による開戦 (圧倒的有利な場合)
         let ambitionThreshold = 2.0;
-        let ambitionChance = 0.05;
+        let ambitionChance = 0.05 * getRegimeProfile(n).war;
         if (n.isGrandEmpire) {
             ambitionThreshold = 1.2;
             ambitionChance = 0.2; // Very aggressive
@@ -10444,6 +10724,18 @@ function updateNationPanel() {
 
     document.getElementById('n-stability').innerText = Math.floor(n.stability) + "%";
     document.getElementById('n-governance').innerText = Math.floor(n.governance);
+    ensurePoliticalState(n);
+    document.getElementById('n-support').innerText =
+        Math.floor(n.regimeSupport) + "% / 正統性 " + Math.floor(n.legitimacy) + "%";
+    const factionLabels = { reform: '改革派', conservative: '保守派', military: '軍部', populace: '民衆' };
+    document.getElementById('n-factions').innerText = Object.entries(n.factions)
+        .sort((a, b) => b[1] - a[1])
+        .map(([key, v]) => `${factionLabels[key]}${Math.round(v)}`).join(' / ');
+    const tenureYears = Math.max(0, year - n.leaderSince);
+    document.getElementById('n-tenure').innerText = tenureYears + "年"
+        + (n.leaderParty ? ` (${n.leaderParty})` : "")
+        + ((n.sysDetailed.includes('君主') || n.sovereign === '君主')
+            ? ` / 王朝${n.dynastyGeneration}代目` : "");
     
     document.getElementById('n-gdp').innerText = formatNum(n.gdp);
     document.getElementById('bar-gdp').style.width = Math.min(100, n.gdp / 1000) + "%";
@@ -10815,6 +11107,27 @@ function sanitizeLoadedNation(n, mapLength) {
     n.ecoIdeology = toSafeString(n.ecoIdeology, '-', 100);
     n.parentName = typeof n.parentName === 'string' ? n.parentName.slice(0, 200) : '';
     n.aiDoctrine = toSafeString(n.aiDoctrine, 'BALANCED', 50);
+    // 政治状態（旧セーブに無ければ政体から補完。未知の詳細政体は
+    // 大枠の代表政体へ写像し、革命政府・臨時政府はそのまま残す）
+    if (!REGIME_PROFILES[n.sysDetailed]) {
+        n.sysDetailed = n.sysBroad === '民主主義' ? '議院内閣制'
+            : n.sysBroad === '全体主義' ? '一党独裁制' : '絶対君主制';
+        n.govType = n.sysDetailed;
+    }
+    n.legitimacy = clamp(toFiniteNumber(n.legitimacy, 45 + getRegimeProfile(n).gov * 0.4), 0, 100);
+    n.regimeSupport = clamp(toFiniteNumber(n.regimeSupport, 40 + getRegimeProfile(n).gov * 0.3), 0, 100);
+    n.regimeSince = Math.max(0, toFiniteNumber(n.regimeSince, 0));
+    n.leaderSince = Math.max(0, toFiniteNumber(n.leaderSince, 0));
+    n.dynastyGeneration = Math.max(1, Math.floor(toFiniteNumber(n.dynastyGeneration, 1)));
+    n.leaderParty = toSafeString(n.leaderParty, '', 100);
+    n.factions = normalizeFactions(
+        (n.factions && typeof n.factions === 'object' && !Array.isArray(n.factions))
+            ? {
+                reform: toFiniteNumber(n.factions.reform, NaN),
+                conservative: toFiniteNumber(n.factions.conservative, NaN),
+                military: toFiniteNumber(n.factions.military, NaN),
+                populace: toFiniteNumber(n.factions.populace, NaN)
+            } : null, n);
     n.partySystem = n.partySystem === 'TWO_PARTY' ? 'TWO_PARTY' : 'MULTI_PARTY';
 
     n.pop = Math.max(0, toFiniteNumber(n.pop, 1000));
