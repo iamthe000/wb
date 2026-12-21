@@ -7811,6 +7811,125 @@ function simulateTick() {
     }
 }
 
+// 同盟名の生成。結成時の構成国・盟主・地域・理念・時代感から名前を決める。
+// 既存セーブの同盟名はそのまま維持し、新規結成（と二国間名からの拡大改称）にだけ適用する。
+function allianceCapitalPlace(n) {
+    const city = (n.cities && n.cities[0] && n.cities[0].name) || '';
+    // 首都名は「◯◯府」形式が多いので、地名として使うときは末尾の府を落とす。
+    const place = city.replace(/府$/, '');
+    return place && place !== n.baseName ? place : (n.baseName || '');
+}
+function allianceRegionWord(members) {
+    const alive = members.filter(n => n && !n.isDead);
+    if (!alive.length) return '';
+    // 島国同士なら海洋、寒冷地・熱帯・乾燥地は気候、同じ大陸なら方位で地域を表す。
+    try {
+        if (alive.every(n => typeof n.isIslandNation === 'function' && n.isIslandNation())) return '海洋';
+    } catch (e) { /* 判定できない場合は次の材料へ */ }
+    const climates = alive.map(n => {
+        const c = n.cities && n.cities[0];
+        return c && Number.isInteger(climateGrid[c.tileIdx]) ? climateGrid[c.tileIdx] : 3;
+    });
+    if (climates.every(c => c === 4 || c === 5 || c === 6)) return '北方';
+    if (climates.every(c => c === 1)) return '南方';
+    if (climates.every(c => c === 2)) return '砂漠';
+    const continents = alive.map(n => {
+        const c = n.cities && n.cities[0];
+        return c && Number.isInteger(continentMap[c.tileIdx]) ? continentMap[c.tileIdx] : -1;
+    });
+    if (continents[0] >= 0 && continents.every(c => c === continents[0])) {
+        const cx = alive.reduce((s, n) => s + (n.centroid?.x || 0), 0) / alive.length;
+        const cy = alive.reduce((s, n) => s + (n.centroid?.y || 0), 0) / alive.length;
+        const dx = width ? cx / width - 0.5 : 0;
+        const dy = height ? cy / height - 0.5 : 0;
+        if (Math.abs(dx) < 0.15 && Math.abs(dy) < 0.15) return '中央';
+        return Math.abs(dy) >= Math.abs(dx) ? (dy < 0 ? '北方' : '南方') : (dx < 0 ? '西方' : '東方');
+    }
+    return '';
+}
+function allianceIdeologyWord(members) {
+    const alive = members.filter(n => n && !n.isDead);
+    if (!alive.length) return { word: '', suffixes: [] };
+    const all = f => alive.every(f);
+    const socialist = n => n.sysDetailed === '前衛党独裁'
+        || ((n.ecoIdeology || '').includes('計画') || (n.ecoIdeology || '').includes('統制')) && n.sysBroad === '全体主義';
+    if (all(socialist)) return { word: '社会主義', suffixes: ['連合', '同盟', '協定'] };
+    if (all(n => n.sysBroad === '民主主義')) return { word: '自由', suffixes: ['同盟', '連合', '共同体', '協定'] };
+    if (all(n => (n.sysDetailed || '').includes('君主') || n.sovereign === '君主' || n.sysDetailed === '帝国'))
+        return { word: '王冠', suffixes: ['同盟', '連合', '協定'] };
+    if (all(n => (n.sysDetailed || '').includes('神権') || n.sovereign === '宗教指導者')
+        || (alive[0].religion && all(n => n.religion === alive[0].religion) && alive.length > 1 && Math.random() < 0.5))
+        return { word: alive[0].religion || '聖', suffixes: ['同盟', '連合', '協定'] };
+    if (all(n => n.aiDoctrine === 'AGGRESSIVE' || (n.sysDetailed || '').includes('軍事') || n.sovereign === '軍部'))
+        return { word: '鉄', suffixes: ['枢軸', '同盟', '防衛圏'] };
+    if (all(n => n.sysBroad === '全体主義')) return { word: '秩序', suffixes: ['同盟', '連合', '防衛圏'] };
+    return { word: '', suffixes: [] };
+}
+function generateAllianceName(members) {
+    const alive = members.filter(n => n && !n.isDead);
+    if (!alive.length) return '同盟';
+    const kanji = alive.some(n => n.cultureType === 'KANJI');
+    const leader = [...alive].sort((a, b) => (b.gdp || 0) - (a.gdp || 0))[0];
+    const place = allianceCapitalPlace(leader);
+    const region = allianceRegionWord(alive);
+    const ideo = allianceIdeologyWord(alive);
+    const modern = Math.max(...alive.map(n => n.tech || 0)) >= 2; // 工業化以降は条約機構・防衛圏らしい語尾も使う
+    const pick = arr => arr[Math.floor(Math.random() * arr.length)];
+    const candidates = [];
+    const add = (name, w) => { if (name) candidates.push({ name, w }); };
+    if (!kanji) {
+        // アルファベット文化圏は従来の英語形を土台に、性格で語尾を変える。
+        const base = alive.length === 2 ? `${alive[0].baseName}-${alive[1].baseName}` : place;
+        add(`${base} Pact`, 3);
+        add(`${place} Treaty Organization`, modern ? 2 : 0);
+        if (ideo.word) add(`${ideo.word === '自由' ? 'Free' : ideo.word === '鉄' ? 'Iron' : 'United'} ${alive.length >= 4 ? 'Alliance' : 'Pact'}`, 2);
+        if (region === '海洋') add(`${place} Maritime Alliance`, 2);
+    } else {
+        // 二国間は国名を並べる形も残しつつ、首都地名・地域・理念の形と競わせる。
+        if (alive.length === 2) {
+            add(`${alive[0].baseName}・${alive[1].baseName}同盟`, 2);
+            add(`${alive[0].baseName}・${alive[1].baseName}協定`, 1);
+        }
+        add(`${place}条約`, 3);
+        if (modern) add(`${place}条約機構`, 2);
+        if (region) {
+            add(`${region}${pick(['同盟', '連合', '協定'])}`, 3);
+            if (modern) add(`${region}防衛圏`, 1);
+            if (ideo.word) add(`${region}${ideo.word}${pick(ideo.suffixes.length ? ideo.suffixes : ['同盟'])}`, 2);
+        }
+        if (ideo.word) add(`${ideo.word}${pick(ideo.suffixes.length ? ideo.suffixes : ['同盟'])}`, 3);
+        if (alive.length >= 4) add(`${place}${pick(['連合', '共同体', '同盟'])}`, 2);
+    }
+    const existing = new Set((typeof alliances !== 'undefined' ? alliances : []).map(a => a.name));
+    const fresh = candidates.filter(c => c.w > 0 && !existing.has(c.name));
+    const pool = fresh.length ? fresh : candidates.filter(c => c.w > 0);
+    let total = pool.reduce((s, c) => s + c.w, 0);
+    let roll = Math.random() * total;
+    let name = pool[pool.length - 1].name;
+    for (const c of pool) { roll -= c.w; if (roll <= 0) { name = c.name; break; } }
+    if (existing.has(name)) {
+        // 同名が既にある場合は結成年を冠して区別する（例: 1234年◯◯同盟）。
+        name = `${year}年${name}`;
+        let i = 2;
+        while (existing.has(name)) name = `${year}年${pool[0].name}・${i++}`;
+    }
+    return name;
+}
+// 二国間名のまま構成国が4カ国以上に広がったら、地域・理念を冠した名前に改称する。
+// それ以外の改名はしない（盟主交代や加入・離脱のたびに名前が変わると追いにくいため）。
+function maybeRenameAllianceOnExpansion(alliance) {
+    if (!alliance || alliance.members.length < 4) return;
+    if (!alliance.name.includes('・') && !alliance.name.includes('-')) return;
+    const members = alliance.members.map(id => nations.find(n => n.id === id)).filter(Boolean);
+    if (members.length < 4) return;
+    const oldName = alliance.name;
+    alliance.name = generateAllianceName(members);
+    if (alliance.name !== oldName) {
+        alliance.addHistory(`同盟「${oldName}」は拡大に伴い「${alliance.name}」に改称しました。`);
+        log(`同盟改称: 「${oldName}」は加盟国の拡大に伴い「${alliance.name}」に改称されました。`, "log-peace");
+    }
+}
+
 function formAlliance(n1, n2) {
     if (n1.allies.includes(n2.id)) return;
     
@@ -7820,8 +7939,7 @@ function formAlliance(n1, n2) {
 
     if (n1.allianceId === -1 && n2.allianceId === -1) {
         // Create new alliance block
-        const suffix = (n1.cultureType === 'KANJI' || n2.cultureType === 'KANJI') ? "条約機構" : " Pact";
-        const allianceName = n1.baseName + "・" + n2.baseName + suffix;
+        const allianceName = generateAllianceName([n1, n2]);
         const newAlliance = new Alliance(allianceIdCounter++, allianceName, n1.id);
         newAlliance.members.push(n2.id);
         n1.allianceId = newAlliance.id;
@@ -7842,6 +7960,7 @@ function formAlliance(n1, n2) {
             });
             alliance.members.push(n2.id);
             n2.allianceId = alliance.id;
+            maybeRenameAllianceOnExpansion(alliance);
             alliance.updateCentroid();
             alliance.addHistory(`${n2.name}が同盟に加入しました。`);
             log(`同盟加入: ${n2.name}が「${alliance.name}」に加入しました。`, "log-peace");
@@ -7859,6 +7978,7 @@ function formAlliance(n1, n2) {
             });
             alliance.members.push(n1.id);
             n1.allianceId = alliance.id;
+            maybeRenameAllianceOnExpansion(alliance);
             alliance.updateCentroid();
             alliance.addHistory(`${n1.name}が同盟に加入しました。`);
             log(`同盟加入: ${n1.name}が「${alliance.name}」に加入しました。`, "log-peace");
@@ -9541,9 +9661,10 @@ function managePartitionPacts() {
 
                 // 秘密分割協定の締結
                 const isKanji = (inv1.cultureType === 'KANJI' || inv2.cultureType === 'KANJI');
-                const pactName = isKanji 
-                    ? `「${inv1.baseName}・${inv2.baseName}秘密協定」` 
-                    : `「${inv1.baseName}-${inv2.baseName} Secret Pact」`;
+                const pactPlace = allianceCapitalPlace((inv1.gdp || 0) >= (inv2.gdp || 0) ? inv1 : inv2);
+                const pactName = isKanji
+                    ? `「${pactPlace}秘密協定」`
+                    : `「${pactPlace} Secret Pact」`;
 
                 const pact = {
                     id: pactIdCounter++,
