@@ -3240,6 +3240,8 @@ class Alliance {
         this.visualCentroid = {x: 0, y: 0};
         this.visualAngle = 0;
         this.largestComponentSize = 0;
+        this.visualLabelSpan = 0;
+        this.labelUseFormal = null;
         this.addHistory(`同盟「${name}」が結成されました。`);
     }
 
@@ -3260,6 +3262,7 @@ class Alliance {
             this.visualCentroid = {x: 0, y: 0};
             this.visualAngle = 0;
             this.largestComponentSize = 0;
+            this.visualLabelSpan = 0;
             return;
         }
 
@@ -3308,6 +3311,20 @@ class Alliance {
             let angle = 0.5 * Math.atan2(2 * covXY, varX - varY);
             const maxRad = 70 * Math.PI / 180;
             this.visualAngle = Math.max(-maxRad, Math.min(maxRad, angle));
+            // ラベル方向（visualAngle）への射影で、重心を中心に
+            // 領土内に収まる幅（タイル数）を求める。同盟名ラベルが
+            // 正式名で収まるか略称にするかの判定に使う。
+            const cosA = Math.cos(this.visualAngle);
+            const sinA = Math.sin(this.visualAngle);
+            let minProj = Infinity, maxProj = -Infinity;
+            for (const idx of largestComponent) {
+                const dx = (idx % width) - this.visualCentroid.x;
+                const dy = Math.floor(idx / width) - this.visualCentroid.y;
+                const proj = dx * cosA + dy * sinA;
+                if (proj < minProj) minProj = proj;
+                if (proj > maxProj) maxProj = proj;
+            }
+            this.visualLabelSpan = Math.max(0, 2 * Math.min(-minProj, maxProj));
         }
     }
 
@@ -5486,7 +5503,17 @@ function renderMap() {
                     ctx.rotate(a.visualAngle - rot.rad);
                     ctx.strokeStyle = "rgba(0,0,0,0.8)";
                     ctx.lineWidth = Math.max(3 / mapScale, 2);
-                    const label = allianceAbbreviation(a.name);
+                    // 表示スペース（領土のラベル方向の幅）に正式名が
+                    // 収まるなら正式名、収まらなければ略称。
+                    const formalName = allianceDisplayName(a.name);
+                    const spanTiles = a.visualLabelSpan > 0
+                        ? a.visualLabelSpan
+                        : Math.sqrt(a.largestComponentSize);
+                    const availableWidth = spanTiles * TILE_SIZE * 0.92;
+                    const useFormal = allianceLabelFits(
+                        ctx.measureText(formalName).width, availableWidth, a.labelUseFormal);
+                    a.labelUseFormal = useFormal;
+                    const label = useFormal ? formalName : allianceShortLabel(a.name);
                     ctx.strokeText(label, 0, 0);
                     ctx.fillStyle = a.color;
                     ctx.fillText(label, 0, 0);
@@ -8135,8 +8162,9 @@ function simulateTick() {
 }
 
 // 同盟名の略称。正式名から決定的に生成するのでセーブ形式は変えず、
-// 既存セーブの同盟にもそのまま使える。地図ラベルでは略称を表示し、
-// 正式名は同盟モーダル・国家パネル・ログで維持する。
+// 既存セーブの同盟にもそのまま使える。地図ラベルでは表示スペースに
+// 収まれば正式名、収まらなければ略称を表示し、正式名は同盟モーダル・
+// 国家パネル・ログで維持する。
 // 略すのはアルファベット名だけ（Northern Free Alliance → NFA、
 // Iron Axis → IA）。漢字を含む名前は略さず正式名のまま表示する
 // （北方自由同盟、鉄枢軸など）。カタカナ地名＋アルファベット語の
@@ -8157,6 +8185,77 @@ function allianceAbbreviation(name) {
         // 混ざる場合はその先頭1字を拾う（アルフヘイム Treaty → アT）。
         return latin ? latin[0].toUpperCase() : [...part][0];
     }).join('');
+}
+
+// 地図ラベル用の正式名。同名回避で付いた結成年と連番は表示しない。
+function allianceDisplayName(name) {
+    return String(name || '').trim().replace(/^\d+年/, '').replace(/・\d+$/, '');
+}
+
+// 地図ラベルで正式名が収まらないときだけ使う短い名前。
+// アルファベット名は大文字略称（NFA等）。漢字名は普段は略さないが、
+// 表示スペースに収まらない場合の例外として漢字略称を使う
+// （北方自由同盟 → 北自盟、鉄枢軸 → 鉄枢）。
+function allianceShortLabel(name) {
+    const raw = allianceDisplayName(name);
+    if (!raw) return raw;
+    if (!/[\u4e00-\u9fff]/.test(raw)) return allianceAbbreviation(raw);
+    const suffixMap = [
+        ['条約機構', '条'], ['聖同盟', '盟'], ['防衛圏', '防圏'],
+        ['共同体', '共'], ['ブロック', 'ブ'], ['社会主義', '社'],
+        ['条約', '条'], ['同盟', '盟'], ['盟約', '盟'], ['軍盟', '盟'],
+        ['枢軸', '枢'], ['陣営', '陣'], ['連合', '連'], ['協定', '協'],
+        ['圏', '圏'], ['盟', '盟']
+    ];
+    let core = raw;
+    let suffix = '';
+    for (const [word, short] of suffixMap) {
+        if (core.length > word.length && core.endsWith(word)) {
+            core = core.slice(0, -word.length);
+            suffix = short;
+            break;
+        }
+    }
+    const knownWords = ['社会主義', '北方', '南方', '東方', '西方', '中央',
+        '海洋', '砂漠', '自由', '王冠', '秩序'];
+    // 語尾がなく短い名前（連合国など）はそのまま。
+    if (!suffix && [...raw].length <= 3) return raw;
+    let head = '';
+    if (core.includes('・')) {
+        // 二国間名は各国の頭文字を拾う（翼門・雲海 → 翼雲）。
+        head = core.split('・').filter(Boolean).map(part => [...part][0]).join('');
+    } else {
+        let rest = core;
+        while (rest.length > 0 && [...head].length < 3) {
+            const known = knownWords.find(word => rest.startsWith(word));
+            if (known) {
+                head += [...known][0];
+                rest = rest.slice(known.length);
+                continue;
+            }
+            // 地名など未知の語のまとまりは、先頭2字まで拾う
+            // （蒼都条約 → 蒼都条、朝霧原同盟 → 朝霧盟）。
+            let run = '';
+            while (rest.length > 0 && !knownWords.some(word => rest.startsWith(word))) {
+                run += [...rest][0];
+                rest = [...rest].slice(1).join('');
+            }
+            head += [...run].slice(0, 2).join('');
+        }
+    }
+    const short = head + suffix;
+    return [...short].length < [...raw].length ? short : raw;
+}
+
+// 正式名が表示スペースに収まるかの判定。境界付近で毎フレーム
+// 切り替わってちらつかないよう、前回正式名だった場合は少し
+// はみ出すまで維持し、略称から戻るときは余裕がある場合だけ戻す。
+function allianceLabelFits(textWidth, availableWidth, wasFormal) {
+    if (!(availableWidth > 0)) return false;
+    const ratio = textWidth / availableWidth;
+    if (wasFormal === true) return ratio <= 1.0;
+    if (wasFormal === false) return ratio <= 0.88;
+    return ratio <= 0.94;
 }
 
 // 同盟名の生成。結成時の構成国・盟主・地域・理念・時代感から名前を決める。
@@ -11273,6 +11372,8 @@ function sanitizeLoadedAlliance(a) {
     a.visualCentroid = normalizeCentroid(a.visualCentroid);
     a.visualAngle = toFiniteNumber(a.visualAngle, 0);
     a.largestComponentSize = Math.max(0, toFiniteNumber(a.largestComponentSize, 0));
+    a.visualLabelSpan = Math.max(0, toFiniteNumber(a.visualLabelSpan, 0));
+    a.labelUseFormal = typeof a.labelUseFormal === 'boolean' ? a.labelUseFormal : null;
 }
 
 function sanitizeLoadedOrganization(o) {
