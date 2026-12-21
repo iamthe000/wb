@@ -4617,7 +4617,8 @@ function loop() {
             const signature = [
                 renderRevision, width, height, canvas.width, canvas.height,
                 window.devicePixelRatio || 1, mapMode, renderMode, activeScenario,
-                zoomLevel, panX, panY, mapRotationDeg, isDrawing, isTerrainEditMode,
+                zoomLevel, panX, panY, mapRotationDeg, isLabelCameraFollowEnabled,
+                isDrawing, isTerrainEditMode,
                 selectedNationId, selected ? selected.name : '',
                 selected ? selected.color : '',
                 selected ? selected.atWarWith.join(',') : '',
