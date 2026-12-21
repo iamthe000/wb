@@ -5490,9 +5490,10 @@ function renderMap() {
             // 同盟モード: 同盟ブロック名の描画
             alliances.forEach(a => {
                 if (a.largestComponentSize > 30) {
-                    const baseSize = 10 / mapScale;
-                    const sizeBonus = Math.min(12 / mapScale, (a.largestComponentSize / 600) / mapScale);
-                    const fontSize = (baseSize + sizeBonus) * 1.2; // 同盟名は少し大きく
+                    // 同盟名は国名より少し大きく。領土が広いほど
+                    // 大きく、狭いほど小さく（mapLabelFontSize）。
+                    const fontSize = mapLabelFontSize(
+                        a.largestComponentSize, mapScale, zoomLevel, 1.15);
                     
                     ctx.font = `bold ${fontSize}px "Yu Gothic", "SimHei", "Segoe UI", sans-serif`;
                     const drawX = offsetX + a.visualCentroid.x * TILE_SIZE;
@@ -5522,9 +5523,21 @@ function renderMap() {
                         fontSize, minFontSize, a.labelUseFormal);
                     a.labelUseFormal = layout.useFormal;
                     const label = layout.useFormal ? formalName : allianceShortLabel(a.name);
-                    if (layout.useFormal && layout.fontScale < 1) {
-                        ctx.font = `bold ${fontSize * layout.fontScale}px "Yu Gothic", "SimHei", "Segoe UI", sans-serif`;
+                    let drawFontSize = fontSize;
+                    if (layout.useFormal) {
+                        drawFontSize = fontSize * layout.fontScale;
+                    } else {
+                        // 略称も表示スペースからはみ出す場合は縮める。
+                        // ただし読める下限（約8px）よりは小さくしない。
+                        const shortWidth = ctx.measureText(label).width;
+                        const fitScale = shortWidth > 0
+                            ? Math.min(1, availableWidth / shortWidth) : 1;
+                        drawFontSize = Math.max(minFontSize, fontSize * fitScale);
                     }
+                    if (drawFontSize !== fontSize) {
+                        ctx.font = `bold ${drawFontSize}px "Yu Gothic", "SimHei", "Segoe UI", sans-serif`;
+                    }
+                    ctx.lineWidth = Math.max(2 / (mapScale * zoomLevel), drawFontSize * 0.18);
                     ctx.strokeText(label, 0, 0);
                     ctx.fillStyle = a.color;
                     ctx.fillText(label, 0, 0);
@@ -5534,9 +5547,8 @@ function renderMap() {
             // 同盟に属さない主要国も表示
             nations.forEach(n => {
                 if (!n.isDead && !n.isPuppet && n.allianceId === -1 && n.largestComponentSize > 50) {
-                    const baseSize = 10 / mapScale;
-                    const sizeBonus = Math.min(12 / mapScale, (n.largestComponentSize / 600) / mapScale);
-                    const fontSize = baseSize + sizeBonus;
+                    const fontSize = mapLabelFontSize(
+                        n.largestComponentSize, mapScale, zoomLevel, 1);
                     ctx.font = `bold ${fontSize}px "Yu Gothic", "SimHei", "Segoe UI", sans-serif`;
                     const drawX = offsetX + n.visualCentroid.x * TILE_SIZE;
                     const drawY = offsetY + n.visualCentroid.y * TILE_SIZE;
@@ -5559,9 +5571,8 @@ function renderMap() {
                 
                 if (!n.isDead && n.largestComponentSize > 30) {
                     // mapScaleが小さい（ズームアウトしている）ほど、フォントサイズを大きくして視認性を維持
-                    const baseSize = 10 / mapScale;
-                    const sizeBonus = Math.min(12 / mapScale, (n.largestComponentSize / 600) / mapScale);
-                    const fontSize = baseSize + sizeBonus;
+                    const fontSize = mapLabelFontSize(
+                        n.largestComponentSize, mapScale, zoomLevel, 1);
                     
                     ctx.font = `bold ${fontSize}px "Yu Gothic", "SimHei", "Segoe UI", sans-serif`;
 
@@ -8256,6 +8267,27 @@ function allianceShortLabel(name) {
     }
     const short = head + suffix;
     return [...short].length < [...raw].length ? short : raw;
+}
+
+// 地図ラベル（同盟名・国名）の基本文字サイズ（地図座標系）。
+// 領土の最大連結成分が広いほど大きく、狭いほど小さくなるよう、
+// 成分サイズの平方根で滑らかに効かせる（線形だと小さい領土では
+// ほぼ一律になり、大きい領土で頭打ちが早かった）。
+// 画面上（ズーム1倍）の目安は、同盟名（emphasis 1.15）で
+// 30タイル約11px、400タイル約14px、2500タイル約20px、
+// 10000タイル約29px（上限）。国名はその約87%で下限約9px。
+// ズームには緩やかに追随させる（画面上は zoom^0.35 倍）。
+// ズームインで地図ほどは大きくならず、ズームアウトでも
+// 読める大きさを保つ。正式名/略称の切り替え判定は
+// allianceLabelLayout 側で表示スペースに対して行うため、
+// この基本サイズを変えても切り替えの閾値（下限約8px）は変わらない。
+function mapLabelFontSize(componentSize, mapScaleValue, zoom, emphasis) {
+    const comp = Number.isFinite(componentSize) && componentSize > 0 ? componentSize : 0;
+    const scale = Number.isFinite(mapScaleValue) && mapScaleValue > 0 ? mapScaleValue : 1;
+    const z = clamp(Number.isFinite(zoom) && zoom > 0 ? zoom : 1, 0.5, 10);
+    const emph = Number.isFinite(emphasis) && emphasis > 0 ? emphasis : 1;
+    const screenSize = clamp(8.5 + Math.sqrt(comp) * 0.17, 9, 26) * emph;
+    return screenSize * Math.pow(z, 0.35) / (scale * z);
 }
 
 // 正式名を表示できるかの判定と、そのときの文字サイズ倍率。
