@@ -79,16 +79,17 @@ function getNationSuffix(n) {
     }
 
     let suffix = "国";
-    // Suffix logic based on detailed political system
+    // 体制語尾は国ごとに決定的に使い分ける（乱数だと改名のたびに揺れるためidで決める）。
+    const variant = Math.abs(n.id || 0);
     if (n.sysDetailed && (n.sysDetailed.includes('君主') || n.sovereign === '君主')) {
-        if (n.sysDetailed === '帝国' || (n.id % 5 === 0)) suffix = "帝国";
-        else suffix = "王国";
-        if (n.sysDetailed === '公国') suffix = "公国";
+        if (n.sysDetailed === '帝国' || variant % 7 === 0) suffix = "帝国";
+        else if (n.sysDetailed === '公国') suffix = variant % 2 === 0 ? "大公国" : "公国";
+        else suffix = ["王国", "王国", "王国", "大公国", "公国", "侯国"][variant % 6];
     } else if (n.sysDetailed && (n.sysDetailed.includes('軍事') || n.sovereign === '軍部')) {
-        suffix = "軍事政権";
+        suffix = ["軍事政権", "軍政国", "軍部統治国"][variant % 3];
     } else if (n.sysDetailed && (n.sysDetailed.includes('神権') || n.sovereign === '宗教指導者')) {
-        suffix = "神聖国";
-    } else if (n.sysDetailed === '貴族寡頭制') {
+        suffix = ["神聖国", "神権国", "聖座国", "神政国"][variant % 4];
+    } else if (n.sysDetailed === '貴族寡頭制' || n.sovereign === '貴族議会') {
         suffix = "貴族共和国";
     } else if (n.sysDetailed === '部族連合制') {
         suffix = "部族連合";
@@ -97,13 +98,16 @@ function getNationSuffix(n) {
     } else if (n.sysDetailed === '指導者崇拝体制') {
         suffix = "独裁国";
     } else if (n.sysBroad === '民主主義') {
-        suffix = "共和国";
-        if (n.stateStruct === '連邦国家') suffix = "連邦" + suffix;
-        if (n.stateStruct === '国家連合') suffix = "連合";
+        suffix = ["共和国", "共和国", "民主共和国", "自由共和国"][variant % 4];
+        if (n.stateStruct === '連邦国家') suffix = variant % 3 === 0 ? "連邦" : "連邦共和国";
+        if (n.stateStruct === '国家連合') suffix = variant % 2 === 0 ? "連合" : "国家連合";
         if (n.sysDetailed === '大統領制' && n.stateStruct === '連邦国家') suffix = "合衆国"; // Flavor override
     } else if (n.sysBroad === '全体主義') {
-        if (n.ecoIdeology && (n.ecoIdeology.includes('計画') || n.ecoIdeology.includes('統制'))) suffix = "社会主義共和国";
-        else suffix = "独裁国";
+        if (n.ecoIdeology && (n.ecoIdeology.includes('計画') || n.ecoIdeology.includes('統制')))
+            suffix = ["社会主義共和国", "人民共和国", "社会主義連邦", "人民民主共和国"][variant % 4];
+        else suffix = ["独裁国", "専制国", "独裁政権"][variant % 3];
+    } else if (n.sovereign === '独裁者') {
+        suffix = "専制国";
     }
     
     // Special cases
@@ -881,7 +885,78 @@ function nameInheritanceRates(level = nameInheritanceLevel) {
     };
 }
 
-const NAME_SYLLABLES = ["アル", "バン", "シー", "ドル", "エル", "ファ", "ゴル", "ハン", "イル", "ジョ", "カ", "ロル", "ミ", "ノル", "パ", "ク", "ロ", "サ", "ティ", "ウル", "ヴァ", "キ", "ズ"];
+const NAME_SYLLABLES = ["アル", "バン", "シー", "ドル", "エル", "ファ", "ゴル", "ハン", "イル", "ジョ", "ロル", "ノル", "ティ", "ウル", "ヴァ", "カイ", "レイ", "セイ", "ノア", "ルア", "ミア", "シア", "リア", "キア", "ゼル", "ヴェル", "ベル", "デル", "テル", "ネル", "メル", "セル", "ケル", "ヴァル", "ガル", "ザル", "サル", "タル", "ナル", "マル", "ラル"];
+
+// 国名・都市名の語彙。以前は全漢字プールから無差別に引いていたため
+// 「哀眼」「泥血」のような響きの悪い組み合わせが出ていた。先頭に置く字、
+// 地名らしい末尾、熟語として成立する二字を分けて組み立てる。
+const KANJI_NAME_LEADS = ["蒼", "碧", "朱", "玄", "紫", "紅", "白", "黒", "金", "銀", "鉄", "玉", "龍", "鳳", "麟", "鶴", "鷹", "狼", "虎", "獅", "鯨", "天", "星", "月", "日", "暁", "旭", "霞", "嵐", "雪", "氷", "霜", "雷", "風", "雲", "海", "潮", "波", "涛", "皇", "聖", "神", "霊", "幻", "翠", "桜", "楓", "藤", "蘭", "菊", "梅", "松", "竹", "炎", "焔", "光", "輝", "凛", "玲", "瑠", "璃", "琥", "珀", "真", "珠", "剛", "剣", "槍", "弓", "盾", "鎧", "翼", "翔", "凌", "凱", "栄", "華", "錦", "綾", "紗", "絹"];
+const KANJI_NAME_TAILS = ["原", "嶺", "峰", "岳", "都", "京", "州", "領", "邦", "藩", "港", "津", "浦", "浜", "島", "岬", "湾", "峡", "谷", "丘", "陵", "野", "森", "湖", "河", "川", "城", "塞", "塔", "門", "橋", "宮", "殿", "苑", "泉", "滝", "崖", "礁", "渚", "洲", "崎", "埼", "涯", "圏", "域", "郷"];
+const KANJI_NAME_WORDS = ["蒼穹", "碧海", "朱雀", "玄武", "白虎", "青龍", "星霜", "月華", "日輪", "暁天", "旭日", "雷鳴", "嵐峰", "雪嶺", "霜原", "氷原", "波濤", "海原", "山嶺", "森羅", "翡翠", "琥珀", "真珠", "金剛", "鉄壁", "皇都", "聖都", "龍脈", "鳳凰", "麒麟", "凌雲", "紫電", "紅蓮", "蒼炎", "碧落", "幽玄", "玲瓏", "瑠璃", "天翔", "翔天", "破軍", "凱旋", "栄華", "錦秋", "桜華", "楓嵐", "藤波", "蘭香", "菊水", "梅香", "松風", "竹林", "炎獄", "光輝", "凛然", "剣岳", "弓張", "盾島", "翼港", "覇道", "征夷", "天涯", "海涯", "星海", "月海", "雲海", "霧島", "朝霧", "夕凪", "凪海", "潮騒", "磯波", "渚月", "汀洲", "汀波", "蒼天", "碧天", "玄天", "紫天", "龍天", "鳳天"];
+// 音節系（カタカナ）の語幹と接尾辞。-ia/-land/-mark/-gard/-heim/-stan/-reich 等に相当。
+const NAME_STEMS = ["アル", "ヴェル", "ゼル", "カイ", "レイ", "セイ", "ノア", "ルア", "ミア", "シア", "リア", "キア", "ヴィア", "ザール", "マルク", "ドール", "ミール", "サール", "トール", "ヴェール", "ノール", "イール", "アイン", "ライン", "クレア", "セリア", "アリア", "エリス", "ルナ", "ステラ", "アストラ", "ルクス", "ノクス", "ヴェスパ", "ゼニス", "アビス", "エーテル", "コスモス", "カオス", "オーロラ", "ゼフィール", "ボレアス", "エウロス", "アウロラ", "セラフィム", "ケルビム", "サリエル", "アザゼル", "ベリアル", "ルシファー", "ワルキューレ", "ヴァルハラ", "アスガルド", "ミドガルド", "ニヴルヘイム", "ムスペルヘイム", "アルフヘイム", "ヴァナヘイム", "ヨトゥンヘイム", "ジークフリート", "ブリュンヒルデ"];
+const NAME_ENDINGS = ["イア", "ランド", "マルク", "ガルド", "ヘイム", "スタン", "ライヒ", "ブルク", "ドール", "ヴィア", "ミア", "リア", "ニア", "ティア", "ルド", "ガルト", "ベルク", "ハイム", "ヴェール", "ノール", "ミール", "サール", "トール", "イール", "アイン", "ライン", "クレア", "セリア", "エリス", "オルド", "アルド", "エルド", "イルド", "オルム", "アルム", "エイム", "オイム", "ニアン", "リアン", "ティアン", "ヴィアン", "ミアール", "リアール"];
+
+function pickNamePart(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
+
+// 漢字系の基本名。root（地域の語根）と geo（立地の字）があれば系統・土地に寄せる。
+function composeKanjiBaseName(root = null, geoKanji = null) {
+    const geo = (geoKanji && geoKanji.length) ? geoKanji : null;
+    for (let i = 0; i < 20; i++) {
+        const roll = Math.random();
+        let name;
+        if (roll < 0.22) {
+            // 熟語として成立する二字。語根を含むものがあれば半分はそちら。
+            const withRoot = root ? KANJI_NAME_WORDS.filter(w => w.includes(root)) : [];
+            name = (withRoot.length && Math.random() < 0.5) ? pickNamePart(withRoot) : pickNamePart(KANJI_NAME_WORDS);
+            if (Math.random() < 0.15) name += pickNamePart(["原", "嶺", "峰", "都", "京", "州", "領", "邦", "港", "島", "湾", "圏", "域", "郷"]);
+        } else if (roll < 0.62) {
+            name = (root || pickNamePart(KANJI_NAME_LEADS)) + pickNamePart(KANJI_NAME_TAILS);
+        } else if (roll < 0.88 && geo) {
+            // 立地の字は末尾か、格好いい先頭字の後ろに置く（海紗のような逆転を避ける）。
+            name = Math.random() < 0.6
+                ? pickNamePart(geo) + pickNamePart(KANJI_NAME_TAILS)
+                : (root || pickNamePart(KANJI_NAME_LEADS)) + pickNamePart(geo);
+        } else {
+            name = pickNamePart(KANJI_NAME_WORDS);
+        }
+        // 同じ字の重なり（島島・鉄鉄等）は避ける。
+        if (name.length >= 2 && new Set(name).size === name.length) return name;
+    }
+    return pickNamePart(KANJI_NAME_WORDS);
+}
+
+// 音節系の基本名。語幹＋接尾辞を軸に、立地の音も混ぜる。
+function composeKatakanaBaseName(root = null, geoSyl = null, compact = false) {
+    const geo = (geoSyl && geoSyl.length) ? geoSyl : null;
+    for (let i = 0; i < 20; i++) {
+        const stem = root || pickNamePart(NAME_STEMS);
+        // 長い語幹（ヴァルハラ等）はそれ自体で国名として成立するので、
+        // 接尾辞は付けないか短いものだけにする。
+        if (stem.length >= 5) {
+            return Math.random() < 0.7 ? stem : stem + pickNamePart(["イア", "ルド", "ニア"]);
+        }
+        const roll = Math.random();
+        let name, part = '';
+        if (roll < 0.45) {
+            part = pickNamePart(NAME_ENDINGS);
+            name = stem + part;
+        } else if (roll < 0.65 && geo) {
+            part = pickNamePart(geo);
+            name = Math.random() < 0.5 ? stem + part : part + stem;
+        } else if (roll < 0.85) {
+            part = pickNamePart(NAME_SYLLABLES);
+            name = stem + part;
+        } else {
+            part = pickNamePart(NAME_SYLLABLES);
+            name = stem + part + (compact ? '' : pickNamePart(NAME_ENDINGS));
+        }
+        // 語幹や部品が二度出る名前（ドールドル等）は避ける。
+        if (part && (stem.includes(part) || part.includes(stem))) continue;
+        if (name.length >= 3 && name.length <= (compact ? 7 : 9)) return name;
+    }
+    return pickNamePart(NAME_STEMS) + pickNamePart(NAME_ENDINGS);
+}
 
 function isLivingBaseNameTaken(name, excludeId = -1) {
     // 滅亡国の名前は再興国が引き継げるよう、重複判定は生存国だけに限る。
@@ -1166,8 +1241,8 @@ function findRegionalPredecessor(tileIdx, excludeId = -1) {
 function regionalCellRoot(cx, cy, cultureType) {
     let h = (cx * 374761393 + cy * 668265263) >>> 0;
     h = ((h ^ (h >> 13)) * 1274126177) >>> 0;
-    if (cultureType === 'KANJI') return KANJI_CHARS[h % KANJI_CHARS.length];
-    return NAME_SYLLABLES[h % NAME_SYLLABLES.length];
+    if (cultureType === 'KANJI') return KANJI_NAME_LEADS[h % KANJI_NAME_LEADS.length];
+    return NAME_STEMS[h % NAME_STEMS.length];
 }
 
 function regionalNameRoot(tileIdx, cultureType) {
@@ -1226,19 +1301,19 @@ function geographicNameParts(tileIdx) {
     const kanji = [], syl = [];
     // 四方に海がある土地は島、一方向だけなら沿岸として語彙を分ける。
     const surroundedByWater = waterDirs.n > 0 && waterDirs.s > 0 && waterDirs.e > 0 && waterDirs.w > 0;
-    if (waterRatio >= 0.3 && surroundedByWater) { kanji.push('島', '海', '潮', '洋'); syl.push('マリ', 'シー', 'アイ', 'オー'); }
-    else if (waterRatio >= 0.1) { kanji.push('港', '浜', '岸', '海'); syl.push('ポル', 'マリ', 'シー'); }
-    if (mountain / Math.max(1, total) >= 0.12 || grid[tileIdx] === 2) { kanji.push('山', '岳', '峰', '岩'); syl.push('モン', 'アル', 'ロク'); }
-    if (river > 0) { kanji.push('河', '川', '湖'); syl.push('リバ', 'フル'); }
-    if (climate === 1) { kanji.push('翠', '夏', '陽'); syl.push('サン', 'トロ'); }
-    else if (climate === 2) { kanji.push('砂', '陽', '乾'); syl.push('サン', 'デュン'); }
-    else if (climate === 4) { kanji.push('雪', '霜'); syl.push('ノル', 'スノ'); }
-    else if (climate === 5) { kanji.push('氷', '雪', '極'); syl.push('ノル', 'アイ'); }
-    else if (climate === 6) { kanji.push('岳', '峰', '雲'); syl.push('モン'); }
-    else { kanji.push('緑', '森', '和'); syl.push('ヴェル', 'シル'); }
+    if (waterRatio >= 0.3 && surroundedByWater) { kanji.push('島', '海', '潮', '洋', '渚', '礁', '岬'); syl.push('マリ', 'シー', 'アイ', 'オー', 'マリン', 'オシア', 'アイラ'); }
+    else if (waterRatio >= 0.1) { kanji.push('港', '浜', '岸', '海', '渚', '岬', '湾'); syl.push('ポル', 'マリ', 'シー', 'ポルト', 'マリナ'); }
+    if (mountain / Math.max(1, total) >= 0.12 || grid[tileIdx] === 2) { kanji.push('山', '岳', '峰', '岩', '嶺', '崖', '巌'); syl.push('モン', 'アル', 'ロク', 'ベルク', 'モンテ'); }
+    if (river > 0) { kanji.push('河', '川', '湖', '泉', '滝', '洲'); syl.push('リバ', 'フル', 'アクア'); }
+    if (climate === 1) { kanji.push('翠', '碧', '夏', '陽', '椰'); syl.push('サン', 'トロ', 'ヴェルデ'); }
+    else if (climate === 2) { kanji.push('砂', '陽', '乾', '漠', '炎'); syl.push('サン', 'デュン', 'サハル'); }
+    else if (climate === 4) { kanji.push('雪', '霜', '凛'); syl.push('ノル', 'スノ', 'フロス'); }
+    else if (climate === 5) { kanji.push('氷', '雪', '極', '凛'); syl.push('ノル', 'アイ', 'グラシ'); }
+    else if (climate === 6) { kanji.push('岳', '峰', '雲', '嶺'); syl.push('モン', 'アルプ'); }
+    else { kanji.push('緑', '森', '和', '翠', '桜'); syl.push('ヴェル', 'シル', 'フロル'); }
     if (latRatio < 0.18 || latRatio > 0.82) { kanji.push('雪', '霜'); syl.push('ノル'); }
     else if (latRatio > 0.38 && latRatio < 0.62) { kanji.push('陽', '夏'); syl.push('サン'); }
-    if (water === 0) { kanji.push('土', '田', '央'); syl.push('テラ', 'グラン'); }
+    if (water === 0) { kanji.push('土', '田', '央', '原', '野'); syl.push('テラ', 'グラン', 'プラナ'); }
     return { kanji: kanji, syl: syl, waterRatio: waterRatio };
 }
 
@@ -1253,12 +1328,14 @@ function variantBaseName(baseName, tileIdx, refX, refY, cultureType, excludeId =
         const dir = Math.abs(dx) >= Math.abs(dy) ? (dx >= 0 ? '東' : '西') : (dy >= 0 ? '南' : '北');
         candidates.push(dir + baseName, '新' + baseName,
             baseName + geo.kanji[Math.floor(Math.random() * geo.kanji.length)],
-            '大' + baseName);
+            '大' + baseName,
+            baseName + pickNamePart(KANJI_NAME_TAILS));
     } else {
         const dir = Math.abs(dx) >= Math.abs(dy) ? (dx >= 0 ? 'イー' : 'ウェ') : (dy >= 0 ? 'サウ' : 'ノル');
         candidates.push(dir + baseName, 'ニュー' + baseName,
             geo.syl[Math.floor(Math.random() * geo.syl.length)] + baseName,
-            baseName + geo.syl[Math.floor(Math.random() * geo.syl.length)]);
+            baseName + geo.syl[Math.floor(Math.random() * geo.syl.length)],
+            baseName + pickNamePart(NAME_ENDINGS));
     }
     // 候補の順序を少し混ぜて、毎回同じ派生形にならないようにする。
     candidates.sort(() => Math.random() - 0.5);
@@ -1361,24 +1438,9 @@ function generateLocationBaseName(nation, tileIdx, parent = null) {
     const root = regionalNameRoot(tileIdx, nation.cultureType);
     const pick = arr => arr[Math.floor(Math.random() * arr.length)];
     for (let i = 0; i < 100; i++) {
-        let name;
-        if (nation.cultureType === 'KANJI') {
-            const g = pick(geo.kanji), r = pick(KANJI_CHARS);
-            const roll = Math.random();
-            name = roll < 0.35 ? g + root
-                : roll < 0.6 ? root + g
-                : roll < 0.8 ? g + r
-                : roll < 0.9 ? root + r
-                : g + root + r;
-        } else {
-            const g = pick(geo.syl), r = pick(NAME_SYLLABLES);
-            const roll = Math.random();
-            name = roll < 0.35 ? root + g
-                : roll < 0.6 ? g + root
-                : roll < 0.8 ? root + r
-                : roll < 0.9 ? g + r
-                : root + g + r;
-        }
+        const name = nation.cultureType === 'KANJI'
+            ? composeKanjiBaseName(root, geo.kanji)
+            : composeKatakanaBaseName(root, geo.syl);
         // 新規命名が無関係な滅亡国の名前と偶然一致しないよう過去の全国家と照合する。
         if (!isBaseNameTaken(name, nation.id)) return name;
     }
@@ -3437,40 +3499,33 @@ class Nation {
         // 立地が分からない命名では固定名を引かない。プールからランダムに
         // 引くと、土地と無関係な国の名前を名乗ってしまうため。
         // 立地が分かる建国は generateLocationBaseName 側で土地判定する。
-        if (this.cultureType === 'KANJI') {
-            for(let i=0; i<100; i++) {
-                const len = Math.random() < 0.8 ? 2 : 3;
-                let name = "";
-                for(let j=0; j<len; j++) name += KANJI_CHARS[Math.floor(Math.random()*KANJI_CHARS.length)];
-                if (!isBaseNameTaken(name, this.id)) return name;
-            }
-            return KANJI_CHARS[Math.floor(Math.random()*KANJI_CHARS.length)] + KANJI_CHARS[Math.floor(Math.random()*KANJI_CHARS.length)] + Math.floor(Math.random()*100);
-        } else {
-            const syl = ["アル", "バン", "シー", "ドル", "エル", "ファ", "ゴル", "ハン", "イル", "ジョ", "カ", "ロル", "ミ", "ノル", "パ", "ク", "ロ", "サ", "ティ", "ウル", "ヴァ", "キ", "ズ"];
-            for(let i=0; i<100; i++) {
-                let name = syl[Math.floor(Math.random()*syl.length)] + syl[Math.floor(Math.random()*syl.length)];
-                if (!isBaseNameTaken(name, this.id)) return name;
-            }
-            return syl[Math.floor(Math.random()*syl.length)] + syl[Math.floor(Math.random()*syl.length)] + Math.floor(Math.random()*100);
+        for(let i=0; i<100; i++) {
+            const name = this.cultureType === 'KANJI'
+                ? composeKanjiBaseName()
+                : composeKatakanaBaseName();
+            if (!isBaseNameTaken(name, this.id)) return name;
         }
+        return (this.cultureType === 'KANJI' ? composeKanjiBaseName() : composeKatakanaBaseName())
+            + Math.floor(Math.random()*100);
     }
 
     generateCityName() {
         if (this.cultureType === 'KANJI') {
-            const suffix = ["市", "京", "都", "府", "港", "宿", "町"];
+            const suffix = ["市", "京", "都", "府", "港", "城", "宿", "町", "要塞"];
             for(let i=0; i<100; i++) {
-                let name = KANJI_CHARS[Math.floor(Math.random()*KANJI_CHARS.length)] + KANJI_CHARS[Math.floor(Math.random()*KANJI_CHARS.length)] + suffix[Math.floor(Math.random()*suffix.length)];
+                let name = composeKanjiBaseName() + suffix[Math.floor(Math.random()*suffix.length)];
                 if (!isCityNameTaken(name)) return name;
             }
-            return KANJI_CHARS[Math.floor(Math.random()*KANJI_CHARS.length)] + "市" + Math.floor(Math.random()*100);
+            return composeKanjiBaseName() + "市" + Math.floor(Math.random()*100);
         } else {
-            const syl = ["アル", "バン", "シー", "ドル", "エル", "ファ", "ゴル", "ハン", "イル", "ジョ", "カ", "ロル", "ミ", "ノル", "パ", "ク", "ロ", "サ", "ティ", "ウル", "ヴァ", "キ", "ズ"];
-            const suffix = ["市", "府", "京", "要塞", "港", "都"];
+            const suffix = ["市", "府", "京", "要塞", "港", "都", "城"];
             for(let i=0; i<100; i++) {
-                let name = syl[Math.floor(Math.random()*syl.length)] + syl[Math.floor(Math.random()*syl.length)] + suffix[Math.floor(Math.random()*suffix.length)];
+                const base = composeKatakanaBaseName(null, null, true);
+                const suf = suffix[Math.floor(Math.random()*suffix.length)];
+                let name = base + suf;
                 if (!isCityNameTaken(name)) return name;
             }
-            return syl[Math.floor(Math.random()*syl.length)] + syl[Math.floor(Math.random()*syl.length)] + suffix[Math.floor(Math.random()*suffix.length)] + Math.floor(Math.random()*100);
+            return composeKatakanaBaseName(null, null, true) + "市" + Math.floor(Math.random()*100);
         }
     }
 
@@ -8082,8 +8137,10 @@ function simulateTick() {
 // 既存セーブの同盟名はそのまま維持し、新規結成（と二国間名からの拡大改称）にだけ適用する。
 function allianceCapitalPlace(n) {
     const city = (n.cities && n.cities[0] && n.cities[0].name) || '';
-    // 首都名は「◯◯府」形式が多いので、地名として使うときは末尾の府を落とす。
-    const place = city.replace(/府$/, '');
+    // 首都名の末尾の市・府・都・京・港・要塞等は地名として使うとき落とす
+    // （「蒼都京条約」のような重なりを避ける）。
+    const stripped = city.replace(/(要塞|市|府|都|京|港|町|宿|城)$/, '');
+    const place = stripped || city;
     return place && place !== n.baseName ? place : (n.baseName || '');
 }
 function allianceRegionWord(members) {
@@ -8120,16 +8177,16 @@ function allianceIdeologyWord(members) {
     const all = f => alive.every(f);
     const socialist = n => n.sysDetailed === '前衛党独裁'
         || ((n.ecoIdeology || '').includes('計画') || (n.ecoIdeology || '').includes('統制')) && n.sysBroad === '全体主義';
-    if (all(socialist)) return { word: '社会主義', suffixes: ['連合', '同盟', '協定'] };
-    if (all(n => n.sysBroad === '民主主義')) return { word: '自由', suffixes: ['同盟', '連合', '共同体', '協定'] };
+    if (all(socialist)) return { word: '社会主義', suffixes: ['連合', '同盟', '協定', 'ブロック', '陣営', '盟'] };
+    if (all(n => n.sysBroad === '民主主義')) return { word: '自由', suffixes: ['同盟', '連合', '共同体', '協定', '盟約', '盟'] };
     if (all(n => (n.sysDetailed || '').includes('君主') || n.sovereign === '君主' || n.sysDetailed === '帝国'))
-        return { word: '王冠', suffixes: ['同盟', '連合', '協定'] };
+        return { word: '王冠', suffixes: ['同盟', '連合', '協定', '盟約', '盟'] };
     if (all(n => (n.sysDetailed || '').includes('神権') || n.sovereign === '宗教指導者')
         || (alive[0].religion && all(n => n.religion === alive[0].religion) && alive.length > 1 && Math.random() < 0.5))
-        return { word: alive[0].religion || '聖', suffixes: ['同盟', '連合', '協定'] };
+        return { word: alive[0].religion || '聖', suffixes: ['同盟', '連合', '協定', '聖同盟', '盟約'] };
     if (all(n => n.aiDoctrine === 'AGGRESSIVE' || (n.sysDetailed || '').includes('軍事') || n.sovereign === '軍部'))
-        return { word: '鉄', suffixes: ['枢軸', '同盟', '防衛圏'] };
-    if (all(n => n.sysBroad === '全体主義')) return { word: '秩序', suffixes: ['同盟', '連合', '防衛圏'] };
+        return { word: '鉄', suffixes: ['枢軸', '同盟', '防衛圏', '盟', '軍盟'] };
+    if (all(n => n.sysBroad === '全体主義')) return { word: '秩序', suffixes: ['同盟', '連合', '防衛圏', '盟', '圏'] };
     return { word: '', suffixes: [] };
 }
 function generateAllianceName(members) {
@@ -8151,40 +8208,43 @@ function generateAllianceName(members) {
         const ideoEn = { '自由': 'Free', '鉄': 'Iron', '社会主義': 'Socialist', '王冠': 'Crown', '秩序': 'Order', '聖': 'Holy',
             '太陽神教': 'Solar', '海霊信仰': 'Oceanic', '機械崇拝': 'Machine', '自然の秩序': 'Verdant', '混沌': 'Chaos', '虚無': 'Void' }[ideo.word] || '';
         const ideoSuffixesEn = {
-            '自由': ['Alliance', 'League', 'Community', 'Accord', 'Entente'],
-            '社会主義': ['Union', 'Bloc', 'Alliance', 'Accord'],
-            '王冠': ['League', 'Alliance', 'Entente', 'Accord'],
-            '鉄': modern ? ['Axis', 'Bloc', 'Alliance', 'Defense Sphere'] : ['Axis', 'Bloc', 'Alliance'],
-            '秩序': modern ? ['Bloc', 'Union', 'Alliance', 'Defense Sphere'] : ['Bloc', 'Union', 'Alliance']
-        }[ideo.word] || ['League', 'Alliance', 'Covenant', 'Accord'];
+            '自由': ['Alliance', 'League', 'Community', 'Accord', 'Entente', 'Concord', 'Covenant'],
+            '社会主義': ['Union', 'Bloc', 'Alliance', 'Accord', 'Compact'],
+            '王冠': ['League', 'Alliance', 'Entente', 'Accord', 'Concord'],
+            '鉄': modern ? ['Axis', 'Bloc', 'Alliance', 'Defense Sphere', 'Shield'] : ['Axis', 'Bloc', 'Alliance'],
+            '秩序': modern ? ['Bloc', 'Union', 'Alliance', 'Defense Sphere', 'Concord'] : ['Bloc', 'Union', 'Alliance', 'Concord']
+        }[ideo.word] || ['League', 'Alliance', 'Covenant', 'Accord', 'Concord', 'Compact'];
         // 二国間は国名を並べる形も残すが、語尾は性格と時代で変える（Pactは候補の一つにすぎない）。
         if (alive.length === 2) {
             add(`${alive[0].baseName}-${alive[1].baseName} ${pick(['Alliance', 'Accord', 'Entente', 'League', 'Pact'])}`, 2);
         }
-        add(`${place} ${pick(['Treaty', 'Accord', 'Entente'])}`, 3);
-        if (modern) add(`${place} Treaty Organization`, 2);
+        add(`${place} ${pick(['Treaty', 'Accord', 'Entente', 'Concord', 'Compact', 'Covenant'])}`, 3);
+        if (modern) add(`${place} ${pick(['Treaty Organization', 'Defense Organization', 'Security Community'])}`, 2);
         if (regionEn) {
-            add(`${regionEn} ${pick(['Alliance', 'League', 'Union', 'Confederation', 'Accord'])}`, 3);
+            add(`${regionEn} ${pick(['Alliance', 'League', 'Union', 'Confederation', 'Accord', 'Concord', 'Federation'])}`, 3);
+            add(`${regionEn} Shield`, 1);
             if (modern) add(`${regionEn} ${pick(['Defense Bloc', 'Security Community', 'Coalition'])}`, 1);
             if (ideoEn) add(`${regionEn} ${ideoEn} ${pick(ideoSuffixesEn)}`, 2);
         }
         if (ideoEn) add(`${ideoEn} ${pick(ideoSuffixesEn)}`, 3);
-        if (alive.length >= 4) add(`${place} ${pick(['Union', 'Community', 'Commonwealth', 'Confederation', 'Alliance'])}`, 2);
+        if (alive.length >= 4) add(`${place} ${pick(['Union', 'Community', 'Commonwealth', 'Confederation', 'Alliance', 'Federation', 'Concord'])}`, 2);
     } else {
         // 二国間は国名を並べる形も残しつつ、首都地名・地域・理念の形と競わせる。
         if (alive.length === 2) {
             add(`${alive[0].baseName}・${alive[1].baseName}同盟`, 2);
             add(`${alive[0].baseName}・${alive[1].baseName}協定`, 1);
+            add(`${alive[0].baseName}・${alive[1].baseName}盟約`, 1);
         }
         add(`${place}条約`, 3);
-        if (modern) add(`${place}条約機構`, 2);
+        add(`${place}盟約`, 2);
+        if (modern) add(`${place}${pick(['条約機構', '防衛機構', '安全保障機構'])}`, 2);
         if (region) {
-            add(`${region}${pick(['同盟', '連合', '協定'])}`, 3);
-            if (modern) add(`${region}防衛圏`, 1);
+            add(`${region}${pick(['同盟', '連合', '協定', '盟約', '共同体', '連邦', '圏'])}`, 3);
+            if (modern) add(`${region}${pick(['防衛圏', '安全保障圏', '防衛機構'])}`, 1);
             if (ideo.word) add(`${region}${ideo.word}${pick(ideo.suffixes.length ? ideo.suffixes : ['同盟'])}`, 2);
         }
         if (ideo.word) add(`${ideo.word}${pick(ideo.suffixes.length ? ideo.suffixes : ['同盟'])}`, 3);
-        if (alive.length >= 4) add(`${place}${pick(['連合', '共同体', '同盟'])}`, 2);
+        if (alive.length >= 4) add(`${place}${pick(['連合', '共同体', '同盟', '連邦', '盟約'])}`, 2);
     }
     const existing = new Set((typeof alliances !== 'undefined' ? alliances : []).map(a => a.name));
     const fresh = candidates.filter(c => c.w > 0 && !existing.has(c.name));
