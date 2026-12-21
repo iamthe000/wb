@@ -7878,12 +7878,31 @@ function generateAllianceName(members) {
     const candidates = [];
     const add = (name, w) => { if (name) candidates.push({ name, w }); };
     if (!kanji) {
-        // アルファベット文化圏は従来の英語形を土台に、性格で語尾を変える。
-        const base = alive.length === 2 ? `${alive[0].baseName}-${alive[1].baseName}` : place;
-        add(`${base} Pact`, 3);
-        add(`${place} Treaty Organization`, modern ? 2 : 0);
-        if (ideo.word) add(`${ideo.word === '自由' ? 'Free' : ideo.word === '鉄' ? 'Iron' : 'United'} ${alive.length >= 4 ? 'Alliance' : 'Pact'}`, 2);
-        if (region === '海洋') add(`${place} Maritime Alliance`, 2);
+        // アルファベット文化圏も漢字側と同じ材料（首都地名・地域・理念・時代感）で
+        // 候補を競わせる。以前は候補が数個しかなく「◯◯-◯◯ Pact」に偏っていた。
+        const regionEn = { '北方': 'Northern', '南方': 'Southern', '東方': 'Eastern', '西方': 'Western', '中央': 'Central', '海洋': 'Maritime', '砂漠': 'Desert' }[region] || '';
+        const ideoEn = { '自由': 'Free', '鉄': 'Iron', '社会主義': 'Socialist', '王冠': 'Crown', '秩序': 'Order', '聖': 'Holy',
+            '太陽神教': 'Solar', '海霊信仰': 'Oceanic', '機械崇拝': 'Machine', '自然の秩序': 'Verdant', '混沌': 'Chaos', '虚無': 'Void' }[ideo.word] || '';
+        const ideoSuffixesEn = {
+            '自由': ['Alliance', 'League', 'Community', 'Accord', 'Entente'],
+            '社会主義': ['Union', 'Bloc', 'Alliance', 'Accord'],
+            '王冠': ['League', 'Alliance', 'Entente', 'Accord'],
+            '鉄': modern ? ['Axis', 'Bloc', 'Alliance', 'Defense Sphere'] : ['Axis', 'Bloc', 'Alliance'],
+            '秩序': modern ? ['Bloc', 'Union', 'Alliance', 'Defense Sphere'] : ['Bloc', 'Union', 'Alliance']
+        }[ideo.word] || ['League', 'Alliance', 'Covenant', 'Accord'];
+        // 二国間は国名を並べる形も残すが、語尾は性格と時代で変える（Pactは候補の一つにすぎない）。
+        if (alive.length === 2) {
+            add(`${alive[0].baseName}-${alive[1].baseName} ${pick(['Alliance', 'Accord', 'Entente', 'League', 'Pact'])}`, 2);
+        }
+        add(`${place} ${pick(['Treaty', 'Accord', 'Entente'])}`, 3);
+        if (modern) add(`${place} Treaty Organization`, 2);
+        if (regionEn) {
+            add(`${regionEn} ${pick(['Alliance', 'League', 'Union', 'Confederation', 'Accord'])}`, 3);
+            if (modern) add(`${regionEn} ${pick(['Defense Bloc', 'Security Community', 'Coalition'])}`, 1);
+            if (ideoEn) add(`${regionEn} ${ideoEn} ${pick(ideoSuffixesEn)}`, 2);
+        }
+        if (ideoEn) add(`${ideoEn} ${pick(ideoSuffixesEn)}`, 3);
+        if (alive.length >= 4) add(`${place} ${pick(['Union', 'Community', 'Commonwealth', 'Confederation', 'Alliance'])}`, 2);
     } else {
         // 二国間は国名を並べる形も残しつつ、首都地名・地域・理念の形と競わせる。
         if (alive.length === 2) {
