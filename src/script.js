@@ -7397,6 +7397,10 @@ function simulateTick() {
             });
         }
         
+        // 同盟の結成と維持は外交対象とは別に毎年判定する。
+        maintainAlliances(n);
+        tryFormAlliance(n);
+
         // 本土所在島を占領している国は、島国の最優先開戦対象にする。
         // 通常のランダム選択に任せると、関係が良い国を引いたターンは
         // 防衛戦が先送りされるため、該当国を必ず選ぶ。
@@ -7460,29 +7464,10 @@ function simulateTick() {
                 }
             }
 
-            // 共通の敵がいるかチェック
-            let commonEnemy = false;
-            n.atWarWith.forEach(e => {
-                if (target.atWarWith.includes(e)) commonEnemy = true;
-            });
-
-            // 同盟形成 (高関係かつ未同盟)
-            const relThreshold = commonEnemy ? 58 : (n.aiDoctrine === 'DIPLOMATIC' ? 68 : 78);
-            if (!n.allies.includes(target.id) && n.relations[target.id] > relThreshold && !n.atWarWith.includes(target.id)) {
-                let chance = commonEnemy ? 0.22 : (n.aiDoctrine === 'DIPLOMATIC' ? 0.07 : 0.025);
-                // 相手が自国より強い場合は、同盟を安全保障として積極的に求める。
-                if (getNationPowerScore(target) > getNationPowerScore(n) * 1.25) chance += 0.12;
-                if (Math.random() < chance) {
-                    formAlliance(n, target);
-                }
-            }
-            
-            // 同盟破棄 (関係悪化)
-            if (n.allies.includes(target.id)) {
-                if (n.relations[target.id] < 0 || n.atWarWith.includes(target.id)) {
-                    breakAlliance(n, target);
-                }
-            }
+            // 通常の同盟結成・維持は、外交対象の選択とは独立した
+            // tryFormAlliance / maintainAlliances で毎年判定する。
+            // （外交対象は交戦相手が最優先になるため、ここで判定すると
+            //   共通の敵がいる戦時ほど同盟が結べなかった）
         }
 
         // 関係変動要因 (より過激に)
@@ -8254,9 +8239,14 @@ function applyYearlyRelationDrift(nation) {
         let value = nation.relations[idKey] ?? 0;
         value += -value * 0.02;
         if ((nation.allies || []).includes(otherId)) value += 1;
-        if (nation.atWarWith.length > 0) {
-            const other = nations.find(otherNation => otherNation.id === otherId);
-            if (other && getSharedEnemy(nation, other)) value += 1;
+        const other = nations.find(otherNation => otherNation.id === otherId);
+        if (other && !other.isDead) {
+            // 宗教・体制の近さは毎年少しずつ関係を押し上げる。
+            // 平均回帰（2%/年）と釣り合う水準は同宗教＋同体制で約+50、
+            // どちらも違う相手では0付近となり、同盟候補が自然に絞られる。
+            if (nation.religion && nation.religion === other.religion) value += 0.6;
+            if (nation.sysBroad && nation.sysBroad === other.sysBroad) value += 0.4;
+            if (nation.atWarWith.length > 0 && getSharedEnemy(nation, other)) value += 1;
         }
         nation.relations[idKey] = clamp(value, -100, 100);
     });
@@ -8349,6 +8339,150 @@ function acceptPuppetDemand(master, target) {
 
 function getSharedEnemy(n1, n2) {
     return n1.atWarWith.some(enemyId => n2.atWarWith.includes(enemyId));
+}
+
+// 同盟維持: 関係が大きく崩れた同盟だけを解消する。
+// 旧仕様は外交対象に選ばれた同盟国との関係が0未満で即破棄だったが、
+// 対象選択は同ブロックを避けるため判定自体がほぼ走らず、逆に国境事件
+// 1回で壊れることもあった。毎年全同盟国を見て、共通の敵がいる間は
+// よほど悪化しない限り維持する。
+function maintainAlliances(nation) {
+    if (!nation || nation.isDead || nation.isPuppet) return;
+    [...(nation.allies || [])].forEach(allyId => {
+        const ally = nations.find(other => other.id === allyId);
+        if (!ally || ally.isDead) return;
+        if (nation.atWarWith.includes(ally.id)) {
+            breakAlliance(nation, ally);
+            return;
+        }
+        const relation = ((nation.relations[ally.id] ?? 0) + (ally.relations[nation.id] ?? 0)) / 2;
+        const limit = getSharedEnemy(nation, ally) ? -50 : -30;
+        if (relation < limit && Math.random() < 0.35) breakAlliance(nation, ally);
+    });
+}
+
+// 同盟結成の専用判定。外交対象（年1国・交戦相手最優先）とは独立に、
+// 毎年いちばん組みやすい相手を1国選んで判定する。
+// 関係値の閾値は固定ではなく、共通の敵・第三勢力への脅威（勢力均衡）・
+// 宗教/体制の近さ・技術時代で下がり、停戦中や孤立主義では上がる。
+function tryFormAlliance(nation) {
+    if (!nation || nation.isDead || nation.isPuppet) return;
+    const ownPower = getNationPowerScore(nation);
+    const ownCoalition = getCoalitionPowerScore(nation);
+
+    // 第三勢力の脅威: 自分・候補以外の最大の単独国／同盟ブロック国力。
+    const alliancePower = new Map();
+    alliances.forEach(alliance => {
+        let total = 0;
+        alliance.members.forEach(memberId => {
+            const member = nations.find(other => other.id === memberId);
+            if (member && !member.isDead) total += getNationPowerScore(member);
+        });
+        alliancePower.set(alliance.id, total);
+    });
+    const ownAllianceSize = nation.allianceId !== -1
+        ? (alliances.find(a => a.id === nation.allianceId)?.members.length ?? 1) : 0;
+
+    let best = null;
+    let bestScore = -Infinity;
+    let bestChance = 0;
+
+    nations.forEach(candidate => {
+        if (!candidate || candidate.isDead || candidate.id === nation.id || candidate.isPuppet) return;
+        if (nation.allies.includes(candidate.id)) return;
+        if (nation.atWarWith.includes(candidate.id)) return;
+        // 別ブロック同士は結ばない（加入は片方が未加入のときだけ）。
+        if (nation.allianceId !== -1 && candidate.allianceId !== -1) return;
+        // 相手が自国の同盟国と交戦中（その逆も）なら組めない。
+        if (candidate.atWarWith.some(id => nation.allies.includes(id))) return;
+        if (nation.atWarWith.some(id => candidate.allies.includes(id))) return;
+
+        const relation = ((nation.relations[candidate.id] ?? 0)
+            + (candidate.relations[nation.id] ?? 0)) / 2;
+        const sharedEnemy = getSharedEnemy(nation, candidate);
+        const sameReligion = !!nation.religion && nation.religion === candidate.religion;
+        const sameSystem = !!nation.sysBroad && nation.sysBroad === candidate.sysBroad;
+        const candidatePower = getNationPowerScore(candidate);
+
+        let threat = 0;
+        nations.forEach(other => {
+            if (!other || other.isDead || other.id === nation.id || other.id === candidate.id) return;
+            if (nation.allies.includes(other.id) || candidate.allies.includes(other.id)) return;
+            if (other.allianceId !== -1
+                && (other.allianceId === nation.allianceId || other.allianceId === candidate.allianceId)) return;
+            threat = Math.max(threat, getNationPowerScore(other));
+        });
+        alliancePower.forEach((power, allianceId) => {
+            if (allianceId === nation.allianceId || allianceId === candidate.allianceId) return;
+            threat = Math.max(threat, power);
+        });
+        const threatRatio = threat / Math.max(1, ownCoalition);
+
+        // 関係値の閾値。外交的ドクトリンは低く、好戦的・大帝国は高い。
+        let threshold = nation.aiDoctrine === 'DIPLOMATIC' ? 38
+            : (nation.aiDoctrine === 'AGGRESSIVE' ? 52 : 45);
+        if (sharedEnemy) threshold -= 25;
+        if (threatRatio > 1.5) threshold -= 15;
+        else if (threatRatio > 1) threshold -= 8;
+        if (sameReligion) threshold -= 8;
+        if (sameSystem) threshold -= 8;
+        const maxTech = Math.max(nation.tech || 0, candidate.tech || 0);
+        if (maxTech >= 3) threshold -= 8;
+        else if (maxTech >= 2) threshold -= 4;
+        if (isInTruce(nation, candidate)) threshold += 20;
+        if (nation.isGrandEmpire || candidate.isGrandEmpire) threshold += 15;
+        const isolationist = isIsolationistNation(nation) || isIsolationistNation(candidate);
+        if (isolationist) threshold += 20;
+        threshold = Math.max(-15, threshold);
+        if (relation <= threshold) return;
+
+        // 結成確率。閾値を超えた分・共通の敵・脅威で上がる。
+        let chance = nation.aiDoctrine === 'DIPLOMATIC' ? 0.05
+            : (nation.aiDoctrine === 'AGGRESSIVE' ? 0.02 : 0.03);
+        chance += Math.min(0.10, (relation - threshold) * 0.003);
+        if (sharedEnemy) chance += 0.16;
+        if (threatRatio > 1.5) chance += 0.08;
+        else if (threatRatio > 1) chance += 0.04;
+        if (sameReligion) chance += 0.02;
+        if (sameSystem) chance += 0.02;
+        // 格上相手には安全保障として積極的に求めるが、圧倒的格上への
+        // 吸収同盟は共通の敵がない限り避ける。
+        if (candidatePower > ownPower * 1.25 && candidatePower <= ownPower * 3) chance += 0.04;
+        if (candidatePower > ownPower * 3 && !sharedEnemy) chance *= 0.5;
+        if (nation.isGrandEmpire || candidate.isGrandEmpire) chance *= 0.5;
+        if (isolationist) chance *= sharedEnemy ? 0.7 : 0.3;
+
+        // 既存ブロックへの加入は新規結成より少し易しいが、巨大ブロックが
+        // 全国を吸い込むのを防ぐため規模が大きいほど確率を落とす。
+        const joiningSize = Math.max(ownAllianceSize,
+            candidate.allianceId !== -1
+                ? (alliances.find(a => a.id === candidate.allianceId)?.members.length ?? 1) : 0);
+        if (joiningSize > 0) chance += 0.03;
+        if (joiningSize >= 12) chance *= 0.15;
+        else if (joiningSize >= 8) chance *= 0.35;
+        chance = Math.min(0.45, chance);
+
+        // 候補の優先度: 関係・共通の敵・近さ・脅威への対抗。
+        let score = relation + (sharedEnemy ? 35 : 0)
+            + (sameReligion ? 12 : 0) + (sameSystem ? 10 : 0)
+            + Math.min(25, Math.max(0, threatRatio - 1) * 20)
+            + chance * 60 + Math.random() * 8;
+        if (nation.centroid && candidate.centroid && width > 0) {
+            const dx = nation.centroid.x - candidate.centroid.x;
+            const dy = nation.centroid.y - candidate.centroid.y;
+            score += Math.max(0, 15 - Math.hypot(dx, dy) / width * 30);
+        }
+        const powerRatio = candidatePower / Math.max(1, ownPower);
+        if (powerRatio > 4 || powerRatio < 0.25) score -= 10;
+
+        if (score > bestScore) {
+            bestScore = score;
+            best = candidate;
+            bestChance = chance;
+        }
+    });
+
+    if (best && Math.random() < bestChance) formAlliance(nation, best);
 }
 
 function chooseNationAITarget(nation) {
