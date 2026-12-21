@@ -522,9 +522,11 @@ let isEventModalEnabled = false;
 let isIslandDefenseEnabled = true;
 let isIsolationismEnabled = true;
 let isFixedProperNamesEnabled = false;
-// 地図ラベル（国名・同盟名）の文字サイズをズームに追随させるか。
-// 既定はオフで、ズームしても画面上の文字の大きさはそのまま
-// （領土の広さによる大小は維持）。オンで従来通り緩やかに追随する。
+// 地図ラベル（国名・同盟名など）の文字の角度を、地図の回転に
+// 追従させるか。既定はオフで、地図を回しても文字の向きは画面に
+// 対してそのまま（領土の形に合わせた傾き visualAngle は残る）。
+// オンでは文字も地図と一緒に回る。文字サイズの大小や略称切り替えは
+// この設定によらず常に行う。
 let isLabelCameraFollowEnabled = false;
 let fixedProperNamePool = [];
 // 固有名詞固定化で固定する名前が、どの土地の名前だったかの記録。
@@ -778,6 +780,21 @@ function normalizeMapRotationDeg(value) {
 function mapRotationTransform() {
     const rad = normalizeMapRotationDeg(mapRotationDeg) * Math.PI / 180;
     return { rad, cos: Math.cos(rad), sin: Math.sin(rad) };
+}
+
+// ラベル描画時の内側の回転角。地図全体は外側で mapRad だけ回って
+// いるので、画面上での文字の角度は mapRad + 戻り値になる。
+// 追従オフ（既定）: baseAngle - mapRad を返し、画面上の角度は
+//   baseAngle のまま（地図を回しても文字は回らない）。
+// 追従オン: baseAngle を返し、画面上の角度は baseAngle + mapRad
+//   （文字も地図と一緒に回る）。
+// baseAngle は国名・同盟名では領土の形に合わせた visualAngle、
+// 戦術ラベル・戦線の数字では 0（水平）。
+function labelInnerRotationRad(baseAngle, mapRad,
+    cameraFollow = isLabelCameraFollowEnabled) {
+    const base = Number.isFinite(baseAngle) ? baseAngle : 0;
+    const map = Number.isFinite(mapRad) ? mapRad : 0;
+    return cameraFollow === true ? base : base - map;
 }
 
 // 宗主国とその傀儡国の間、または同じ宗主国を持つ傀儡国同士の国境か。
@@ -4824,9 +4841,10 @@ function drawTacticalLabel(ctx, x, y, label, color) {
     const rectW = textWidth + padX * 2 + 8;
     const rectH = labelHeight + padY * 2;
 
-    // 地図が回ってもラベルは画面に対して水平に保つ
+    // 文字のカメラ追従がオフなら、地図が回ってもラベルは
+    // 画面に対して水平に保つ。オンなら地図と一緒に回る。
     ctx.translate(x, deconflictedY);
-    ctx.rotate(-mapRotationTransform().rad);
+    ctx.rotate(labelInnerRotationRad(0, mapRotationTransform().rad));
     ctx.translate(-x, -deconflictedY);
     
     // 1. Shadow glow
@@ -4898,9 +4916,10 @@ function drawFrontlineForceNumber(ctx, x, y, force, color) {
     ctx.lineJoin = "round";
     ctx.lineWidth = 3;
     ctx.strokeStyle = "rgba(0, 0, 0, 0.9)";
-    // 地図が回っても数字は画面に対して水平に保つ
+    // 文字のカメラ追従がオフなら、地図が回っても数字は
+    // 画面に対して水平に保つ。オンなら地図と一緒に回る。
     ctx.translate(x, y);
-    ctx.rotate(-mapRotationTransform().rad);
+    ctx.rotate(labelInnerRotationRad(0, mapRotationTransform().rad));
     ctx.strokeText(label, 0, 0);
     ctx.fillStyle = color || "#ffffff";
     ctx.fillText(label, 0, 0);
@@ -5519,7 +5538,7 @@ function renderMap() {
                     
                     ctx.save();
                     ctx.translate(drawX, drawY);
-                    ctx.rotate(a.visualAngle - rot.rad);
+                    ctx.rotate(labelInnerRotationRad(a.visualAngle, rot.rad));
                     ctx.strokeStyle = "rgba(0,0,0,0.8)";
                     ctx.lineWidth = Math.max(3 / mapScale, 2);
                     // 正式名が基本。表示スペース（領土のラベル方向の
@@ -5572,7 +5591,7 @@ function renderMap() {
                     const drawY = offsetY + n.visualCentroid.y * TILE_SIZE;
                     ctx.save();
                     ctx.translate(drawX, drawY);
-                    ctx.rotate(n.visualAngle - rot.rad);
+                    ctx.rotate(labelInnerRotationRad(n.visualAngle, rot.rad));
                     ctx.strokeStyle = "rgba(0,0,0,0.8)";
                     ctx.lineWidth = Math.max(3 / mapScale, 2);
                     ctx.strokeText(n.name, 0, 0);
@@ -5599,7 +5618,7 @@ function renderMap() {
                     
                     ctx.save();
                     ctx.translate(drawX, drawY);
-                    ctx.rotate(n.visualAngle - rot.rad);
+                    ctx.rotate(labelInnerRotationRad(n.visualAngle, rot.rad));
 
                     // 文字の縁取り (厚め)
                     ctx.strokeStyle = "rgba(0,0,0,0.8)";
@@ -8294,20 +8313,19 @@ function allianceShortLabel(name) {
 // 画面上（ズーム1倍）の目安は、同盟名（emphasis 1.15）で
 // 30タイル約11px、400タイル約14px、2500タイル約20px、
 // 10000タイル約29px（上限）。国名はその約87%で下限約9px。
-// カメラ追従がオンのときだけズームに緩やかに追随させる
-// （画面上は zoom^0.35 倍）。オフ（既定）ではズームしても
-// 画面上の文字の大きさはそのままで、領土の広さによる大小だけが残る。
+// ズームにも緩やかに追随させる（画面上は zoom^0.35 倍）。
+// 文字のカメラ追従設定は角度だけの話で、サイズの大小は
+// 設定によらず常に行う。
 // 正式名/略称の切り替え判定は
 // allianceLabelLayout 側で表示スペースに対して行うため、
 // この基本サイズを変えても切り替えの閾値（下限約8px）は変わらない。
-function mapLabelFontSize(componentSize, mapScaleValue, zoom, emphasis,
-    cameraFollow = isLabelCameraFollowEnabled) {
+function mapLabelFontSize(componentSize, mapScaleValue, zoom, emphasis) {
     const comp = Number.isFinite(componentSize) && componentSize > 0 ? componentSize : 0;
     const scale = Number.isFinite(mapScaleValue) && mapScaleValue > 0 ? mapScaleValue : 1;
     const z = clamp(Number.isFinite(zoom) && zoom > 0 ? zoom : 1, 0.5, 10);
     const emph = Number.isFinite(emphasis) && emphasis > 0 ? emphasis : 1;
     const screenSize = clamp(8.5 + Math.sqrt(comp) * 0.17, 9, 26) * emph;
-    const zoomFactor = cameraFollow === true ? Math.pow(z, 0.35) : 1;
+    const zoomFactor = Math.pow(z, 0.35);
     return screenSize * zoomFactor / (scale * z);
 }
 
@@ -11592,7 +11610,7 @@ function loadGame(file) {
             isIsolationismEnabled = data.isIsolationismEnabled !== undefined
                 ? data.isIsolationismEnabled === true : true;
             isFixedProperNamesEnabled = data.isFixedProperNamesEnabled === true;
-            // 文字のカメラ追従。旧セーブには無いのでオフで補う。
+            // 文字のカメラ追従（角度）。旧セーブには無いのでオフで補う。
             isLabelCameraFollowEnabled = data.isLabelCameraFollowEnabled === true;
             fixedProperNamePool = Array.isArray(data.fixedProperNamePool)
                 ? [...new Set(data.fixedProperNamePool
