@@ -606,6 +606,43 @@ function getGreatPowers() {
 let zoomLevel = 1.0;
 let panX = 0;
 let panY = 0;
+// 地図を見る角度（傾き、0〜60度）。0で従来の真上表示。
+// 2Dタイル描画なので、縦方向の圧縮（cos）と斜めずらし（shear）で
+// 斜め見下ろしらしく見せる。描画と座標判定（getGridPos）で
+// 同じ変換の順・逆を使うので、クリック/ホバーは傾けてもずれない。
+let mapTiltDeg = 0;
+
+function clampMapTiltDeg(value) {
+    return Number.isFinite(value) ? Math.min(60, Math.max(0, value)) : 0;
+}
+
+// 中心基準のワールド座標 (wx, wy) への傾き変換:
+//   tx = wx + shear * wy
+//   ty = wy * cos
+// 逆変換は wy = ty / cos、wx = tx - shear * wy。
+function mapTiltTransform() {
+    const rad = clampMapTiltDeg(mapTiltDeg) * Math.PI / 180;
+    return { cos: Math.cos(rad), shear: Math.sin(rad) * 0.5 };
+}
+
+// 宗主国とその傀儡国の間、または同じ宗主国を持つ傀儡国同士の国境か。
+// この国境だけ点線で描き、他の国境は従来通り実線にする。
+function isPuppetBorder(o1, o2, nationsById) {
+    if (o1 < 0 || o2 < 0 || o1 === o2) return false;
+    const a = nationsById[o1];
+    const b = nationsById[o2];
+    if (!a || !b) return false;
+    if (a.isPuppet && a.masterId === o2) return true;
+    if (b.isPuppet && b.masterId === o1) return true;
+    return a.isPuppet && b.isPuppet && a.masterId !== -1 && a.masterId === b.masterId;
+}
+
+function updateMapTiltUI() {
+    const slider = document.getElementById('map-tilt');
+    if (slider) slider.value = mapTiltDeg;
+    const value = document.getElementById('map-tilt-value');
+    if (value) value.innerText = Math.round(mapTiltDeg) + '°';
+}
 let isPanning = false;
 let lastMouseX = 0;
 let lastMouseY = 0;
@@ -1932,7 +1969,18 @@ function setupInput() {
         zoomLevel = 1.0;
         panX = 0;
         panY = 0;
+        mapTiltDeg = 0;
+        updateMapTiltUI();
     });
+
+    const mapTiltSlider = document.getElementById('map-tilt');
+    if (mapTiltSlider) {
+        mapTiltSlider.addEventListener('input', (e) => {
+            mapTiltDeg = clampMapTiltDeg(parseFloat(e.target.value));
+            updateMapTiltUI();
+        });
+    }
+    updateMapTiltUI();
 
     document.getElementById('btn-pan-up').addEventListener('click', () => { panY += 50; });
     document.getElementById('btn-pan-down').addEventListener('click', () => { panY -= 50; });
@@ -2649,9 +2697,14 @@ function getGridPos(e) {
     
     const scaledX = unpannedX / (mapScale * zoomLevel);
     const scaledY = unpannedY / (mapScale * zoomLevel);
-    
-    const x = Math.floor((scaledX + (width*TILE_SIZE)/2) / TILE_SIZE);
-    const y = Math.floor((scaledY + (height*TILE_SIZE)/2) / TILE_SIZE);
+
+    // 傾き変換の逆変換（renderMap の順変換と対）。
+    const tilt = mapTiltTransform();
+    const worldY = scaledY / tilt.cos;
+    const worldX = scaledX - tilt.shear * worldY;
+
+    const x = Math.floor((worldX + (width*TILE_SIZE)/2) / TILE_SIZE);
+    const y = Math.floor((worldY + (height*TILE_SIZE)/2) / TILE_SIZE);
     return {x, y};
 }
 
@@ -4214,7 +4267,7 @@ function loop() {
             const signature = [
                 renderRevision, width, height, canvas.width, canvas.height,
                 window.devicePixelRatio || 1, mapMode, renderMode, activeScenario,
-                zoomLevel, panX, panY, isDrawing, isTerrainEditMode,
+                zoomLevel, panX, panY, mapTiltDeg, isDrawing, isTerrainEditMode,
                 selectedNationId, selected ? selected.name : '',
                 selected ? selected.color : '',
                 selected ? selected.atWarWith.join(',') : '',
@@ -4820,12 +4873,19 @@ function renderMap() {
     const isLightweight = renderMode === 'lightweight';
     const logicalWidth = canvas.clientWidth;
     const logicalHeight = canvas.clientHeight;
-    // 画面全体に収まるようにスケール調整（0.95倍のマージンを持たせる）
-    mapScale = Math.min(logicalWidth / (width * TILE_SIZE), logicalHeight / (height * TILE_SIZE)) * 0.95;
+    // 傾き変換後の外接矩形が画面全体に収まるようにスケール調整
+    // （0.95倍のマージンを持たせる）。傾き0では従来と同一。
+    const tilt = mapTiltTransform();
+    const bboxWidth = width * TILE_SIZE + Math.abs(tilt.shear) * height * TILE_SIZE;
+    const bboxHeight = height * TILE_SIZE * tilt.cos;
+    mapScale = Math.min(logicalWidth / bboxWidth, logicalHeight / bboxHeight) * 0.95;
 
     ctx.save();
     ctx.translate(logicalWidth / 2 + panX, logicalHeight / 2 + panY);
     ctx.scale(mapScale * zoomLevel, mapScale * zoomLevel);
+    // 中心基準で傾ける: tx = wx + shear * wy、ty = wy * cos
+    // （getGridPos の逆変換と対。ワールド座標系の描画はそのまま使える）
+    ctx.transform(1, 0, tilt.shear, tilt.cos, 0, 0);
     ctx.translate(-(width * TILE_SIZE) / 2, -(height * TILE_SIZE) / 2);
 
     const offsetX = 0;
@@ -5007,9 +5067,11 @@ function renderMap() {
         
         // Build relation cache for performance
         const relationCache = {};
+        const nationsById = {};
         nations.forEach(n => {
             if (n.isDead) return;
             relationCache[n.id] = { war: new Set(n.atWarWith), allies: new Set(n.allies) };
+            nationsById[n.id] = n;
         });
 
         const getStrokeColor = (o1, o2) => {
@@ -5021,6 +5083,8 @@ function renderMap() {
             return "rgba(0,0,0,0.5)";
         };
 
+        let borderDashed = false;
+        ctx.setLineDash([]);
         for (let y = 0; y < height; y++) {
             for (let x = 0; x < width; x++) {
                 const i = y * width + x;
@@ -5030,7 +5094,14 @@ function renderMap() {
                 const rightOwner = (x < width - 1) ? ownerGrid[i + 1] : -2;
                 const bottomOwner = (y < height - 1) ? ownerGrid[i + width] : -2;
 
+                // 宗主国とその傀儡国の間（同じ宗主国の傀儡国同士も含む）は
+                // 点線、それ以外は実線。破線状態の切替は変わった時だけ行う。
                 if (owner !== rightOwner) {
+                    const dashed = isPuppetBorder(owner, rightOwner, nationsById);
+                    if (dashed !== borderDashed) {
+                        ctx.setLineDash(dashed ? [2.5, 2] : []);
+                        borderDashed = dashed;
+                    }
                     ctx.strokeStyle = getStrokeColor(owner, rightOwner);
                     ctx.beginPath();
                     ctx.moveTo(offsetX + (x + 1) * TILE_SIZE, offsetY + y * TILE_SIZE);
@@ -5038,6 +5109,11 @@ function renderMap() {
                     ctx.stroke();
                 }
                 if (owner !== bottomOwner) {
+                    const dashed = isPuppetBorder(owner, bottomOwner, nationsById);
+                    if (dashed !== borderDashed) {
+                        ctx.setLineDash(dashed ? [2.5, 2] : []);
+                        borderDashed = dashed;
+                    }
                     ctx.strokeStyle = getStrokeColor(owner, bottomOwner);
                     ctx.beginPath();
                     ctx.moveTo(offsetX + x * TILE_SIZE, offsetY + (y + 1) * TILE_SIZE);
@@ -5046,6 +5122,7 @@ function renderMap() {
                 }
             }
         }
+        ctx.setLineDash([]);
     }
 
     // 都市の描画
@@ -10174,6 +10251,7 @@ function saveGame() {
         regionNameMemory,
         cityNameMemory,
         nameInheritanceLevel,
+        mapTiltDeg,
         frameCounter, simSpeed,
         concertDuration,
         concertMembers,
@@ -10629,6 +10707,8 @@ function loadGame(file) {
             }
             // 国名の継承度合い。旧セーブには無いので既定値で補う。
             nameInheritanceLevel = clampNameInheritanceLevel(data.nameInheritanceLevel);
+            // 地図の傾き（表示設定）。旧セーブには無いので0度で補う。
+            mapTiltDeg = clampMapTiltDeg(data.mapTiltDeg);
             frameCounter = toFiniteNumber(data.frameCounter, 0);
             simSpeed = Number.isFinite(data.simSpeed) ? Math.min(20, Math.max(1, data.simSpeed)) : 10;
 
@@ -10682,6 +10762,7 @@ function loadGame(file) {
             document.getElementById('info-tension').innerText = worldTension.toFixed(1) + "%";
             document.getElementById('top-ui-tension').innerText = worldTension.toFixed(1) + "%";
             document.getElementById('simSpeed').value = simSpeed;
+            updateMapTiltUI();
             // 旧実装に残っていた未定義関数を呼ばない。設定UIは下でまとめて更新する。
             updateGameRulesUI();
 

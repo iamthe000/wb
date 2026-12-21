@@ -787,6 +787,23 @@ input[type="range"]::-webkit-slider-thumb:hover {
     transform: translateY(1px);
 }
 
+#map-controls-overlay .tilt-controls {
+    flex-direction: row;
+    gap: 6px;
+    font-size: 0.8em;
+    color: var(--text-primary);
+}
+
+#map-controls-overlay .tilt-controls input[type="range"] {
+    width: 72px;
+    margin: 0;
+}
+
+#map-tilt-value {
+    min-width: 28px;
+    text-align: right;
+}
+
 #map-controls-overlay .pan-controls {
     padding: 8px;
 }
