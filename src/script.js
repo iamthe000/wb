@@ -4663,6 +4663,10 @@ function updateGame() {
 }
 
 let lastPausedRenderSignature = null;
+let lastPanelSignature = null;
+function nationsByIdForPanel(id) {
+    return nations.find(n => n.id === id) || null;
+}
 
 function loop() {
     try {
@@ -4705,7 +4709,24 @@ function loop() {
 
         // Logic is now handled by updateGame via Worker
 
-        if (selectedNationId !== -1) updateNationPanel();
+        if (selectedNationId !== -1) {
+            // パネルの値は年次処理でしか変わらないので、毎フレームの
+            // DOM書き換えを避け、年・選択・編集(renderRevision)が
+            // 変わった時だけ更新する。
+            const sel = nationsByIdForPanel(selectedNationId);
+            const panelSignature = [
+                year, selectedNationId, renderRevision,
+                sel ? sel.name : '', sel ? sel.color : '',
+                sel ? sel.atWarWith.join(',') : '',
+                sel ? sel.allianceId : '', alliances.length
+            ].join('|');
+            if (panelSignature !== lastPanelSignature) {
+                lastPanelSignature = panelSignature;
+                updateNationPanel();
+            }
+        } else {
+            lastPanelSignature = null;
+        }
 
         ctx.restore();
     } catch (err) {
@@ -5316,6 +5337,60 @@ function renderMap() {
     const offsetX = 0;
     const offsetY = 0;
 
+    // タイルごとの nations.find（タイル数×国家数）を避けるため、
+    // フレーム冒頭でIDマップと所有者→塗り色のキャッシュを作る。
+    // 塗りは同じ色が横に続く範囲を1回の fillRect にまとめる。
+    const nationsByIdRender = {};
+    nations.forEach(n => { nationsByIdRender[n.id] = n; });
+    const alliancesByIdRender = {};
+    alliances.forEach(a => { alliancesByIdRender[a.id] = a; });
+    const ownerColorCache = {};
+    const ownerFillColor = (owner) => {
+        if (owner in ownerColorCache) return ownerColorCache[owner];
+        const nat = nationsByIdRender[owner];
+        let fillColor = null;
+        if (nat) {
+            fillColor = nat.color;
+            if (mapMode === 'alliance') {
+                if (nat.allianceId !== -1) {
+                    const alliance = alliancesByIdRender[nat.allianceId];
+                    if (alliance) fillColor = alliance.color;
+                } else if (nat.isPuppet && nat.masterId !== -1) {
+                    const master = nationsByIdRender[nat.masterId];
+                    if (master) {
+                        if (master.allianceId !== -1) {
+                            const alliance = alliancesByIdRender[master.allianceId];
+                            if (alliance) fillColor = alliance.color;
+                        } else {
+                            fillColor = master.color;
+                        }
+                    }
+                }
+            } else if (nat.isPuppet && nat.masterId !== -1) {
+                const master = nationsByIdRender[nat.masterId];
+                if (master) fillColor = master.color;
+            }
+        }
+        ownerColorCache[owner] = fillColor;
+        return fillColor;
+    };
+    let runColor = null, runStartX = 0, runEndX = -1, runY = -1;
+    const flushRun = () => {
+        if (runColor === null) return;
+        ctx.fillStyle = runColor;
+        ctx.fillRect(offsetX + runStartX * TILE_SIZE, offsetY + runY * TILE_SIZE,
+            (runEndX - runStartX + 1) * TILE_SIZE, TILE_SIZE);
+        runColor = null;
+    };
+    const queueTile = (color, x, y) => {
+        if (color === runColor && y === runY && x === runEndX + 1) {
+            runEndX = x;
+            return;
+        }
+        flushRun();
+        runColor = color; runStartX = x; runEndX = x; runY = y;
+    };
+
     for (let y = 0; y < height; y++) {
         for (let x = 0; x < width; x++) {
             const i = y * width + x;
@@ -5363,6 +5438,7 @@ function renderMap() {
                 if (type === 2) { baseR=40; baseG=40; baseB=40; } // MOUNTAIN
                 if (type === 3 || type === 4) { baseR=20; baseG=60; baseB=100; } // RIVER
 
+                let militaryColor;
                 if (density > 0) {
                     // 相対密度に応じた色 (青 -> 緑 -> 黄 -> 赤)
                     const d = Math.min(1, density);
@@ -5384,88 +5460,57 @@ function renderMap() {
                         g = 255 - 255 * ((d - 0.75) / 0.25);
                         b = 0;
                     }
-                    ctx.fillStyle = `rgb(${Math.floor(r)}, ${Math.floor(g)}, ${Math.floor(b)})`;
+                    militaryColor = `rgb(${Math.floor(r)}, ${Math.floor(g)}, ${Math.floor(b)})`;
                 } else {
-                    ctx.fillStyle = `rgb(${baseR}, ${baseG}, ${baseB})`;
+                    militaryColor = `rgb(${baseR}, ${baseG}, ${baseB})`;
                 }
-                ctx.fillRect(offsetX + x*TILE_SIZE, offsetY + y*TILE_SIZE, TILE_SIZE, TILE_SIZE);
+                queueTile(militaryColor, x, y);
 
-            } else if (mapMode === 'political' && owner !== -1 && !isDrawing) {
-                // 政治モード: 地形を隠し、国の色のみを表示
-                const nat = nations.find(n => n.id === owner);
-                if (nat) {
+            } else if ((mapMode === 'political' || mapMode === 'alliance') && owner !== -1 && !isDrawing) {
+                // 政治/同盟モード: 国（または同盟ブロック）の色のみを表示。
+                // GRACEFUL_US の国内政治表示だけはタイルごとに政党色を決める。
+                if (mapMode === 'political' && activeScenario === 'GRACEFUL_US'
+                        && nations.length > 0 && owner === nations[0].id) {
+                    const nat = nations[0];
                     let fillColor = nat.color;
-                    
-                    // Detailed Domestic Politics Mode
-                    if (activeScenario === 'GRACEFUL_US' && nat.id === nations[0].id) {
-                        // Find nearest city
-                        let bestCity = null;
-                        let minDist = Infinity;
-                        
-                        for (const c of nat.cities) {
-                            const dx = (c.tileIdx % width) - x;
-                            const dy = Math.floor(c.tileIdx / width) - y;
-                            const dist = dx*dx + dy*dy;
-                            if (dist < minDist) {
-                                minDist = dist;
-                                bestCity = c;
-                                if (minDist < 10) break; 
-                            }
-                        }
-                        
-                        if (bestCity && bestCity.partySupport) {
-                            let maxSupport = -1;
-                            let dominantColor = nat.color;
-                            nat.parties.forEach(p => {
-                                if (bestCity.partySupport[p.name] > maxSupport) {
-                                    maxSupport = bestCity.partySupport[p.name];
-                                    dominantColor = p.color;
-                                }
-                            });
-                            fillColor = dominantColor;
-                        }
-                    } else {
-                        if (nat.isPuppet && nat.masterId !== -1) {
-                            const master = nations.find(m => m.id === nat.masterId);
-                            if (master) fillColor = master.color;
+                    let bestCity = null;
+                    let minDist = Infinity;
+                    for (const c of nat.cities) {
+                        const dx = (c.tileIdx % width) - x;
+                        const dy = Math.floor(c.tileIdx / width) - y;
+                        const dist = dx*dx + dy*dy;
+                        if (dist < minDist) {
+                            minDist = dist;
+                            bestCity = c;
+                            if (minDist < 10) break;
                         }
                     }
-
-                    ctx.fillStyle = fillColor;
-                    ctx.fillRect(offsetX + x*TILE_SIZE, offsetY + y*TILE_SIZE, TILE_SIZE, TILE_SIZE);
-                }
-            } else if (mapMode === 'alliance' && owner !== -1 && !isDrawing) {
-                // 同盟モード: 同盟ブロックごとに色分け
-                const nat = nations.find(n => n.id === owner);
-                if (nat) {
-                    let fillColor = nat.color;
-                    if (nat.allianceId !== -1) {
-                        const alliance = alliances.find(a => a.id === nat.allianceId);
-                        if (alliance) fillColor = alliance.color;
-                    } else if (nat.isPuppet && nat.masterId !== -1) {
-                        const master = nations.find(m => m.id === nat.masterId);
-                        if (master) {
-                            if (master.allianceId !== -1) {
-                                const alliance = alliances.find(a => a.id === master.allianceId);
-                                if (alliance) fillColor = alliance.color;
-                            } else {
-                                fillColor = master.color;
+                    if (bestCity && bestCity.partySupport) {
+                        let maxSupport = -1;
+                        let dominantColor = nat.color;
+                        nat.parties.forEach(p => {
+                            if (bestCity.partySupport[p.name] > maxSupport) {
+                                maxSupport = bestCity.partySupport[p.name];
+                                dominantColor = p.color;
                             }
-                        }
+                        });
+                        fillColor = dominantColor;
                     }
-                    ctx.fillStyle = fillColor;
-                    ctx.fillRect(offsetX + x*TILE_SIZE, offsetY + y*TILE_SIZE, TILE_SIZE, TILE_SIZE);
+                    queueTile(fillColor, x, y);
+                } else {
+                    const fillColor = ownerFillColor(owner);
+                    if (fillColor !== null) queueTile(fillColor, x, y);
+                    else flushRun();
                 }
             } else if (mapMode === 'climate') {
-                ctx.fillStyle = color;
-                ctx.fillRect(offsetX + x*TILE_SIZE, offsetY + y*TILE_SIZE, TILE_SIZE, TILE_SIZE);
+                queueTile(color, x, y);
             } else {
                 // 地形モード (または領土なし): 地形の色を表示
-                ctx.fillStyle = color;
-                ctx.fillRect(offsetX + x*TILE_SIZE, offsetY + y*TILE_SIZE, TILE_SIZE, TILE_SIZE);
-                
+                queueTile(color, x, y);
+
                 // 地形モードのみ山や川を表示
                 if (type === 2) { // 山
+                    flushRun();
                     // Draw mountain peak
                     ctx.fillStyle = "rgba(20,20,20,0.6)";
                     ctx.beginPath();
@@ -5475,17 +5520,19 @@ function renderMap() {
                     ctx.fill();
                 }
                 else if (type === 3) { // 川
+                    flushRun();
                     ctx.fillStyle = "rgba(100,200,255,0.8)";
                     ctx.fillRect(offsetX + x*TILE_SIZE + TILE_SIZE/3, offsetY + y*TILE_SIZE, TILE_SIZE/3, TILE_SIZE);
                 }
                 else if (type === 4) { // 大河
-                    ctx.fillStyle = "#1f618d";
-                    ctx.fillRect(offsetX + x*TILE_SIZE, offsetY + y*TILE_SIZE, TILE_SIZE, TILE_SIZE);
+                    queueTile("#1f618d", x, y);
                 }
             }
         }
     }
     
+    flushRun();
+
     // 国境線の描画 (HOI4スタイル)
     if (!isLightweight && !isDrawing && (mapMode === 'political' || mapMode === 'alliance')) {
         ctx.lineWidth = 2;
@@ -5508,8 +5555,14 @@ function renderMap() {
             return "rgba(0,0,0,0.5)";
         };
 
-        let borderDashed = false;
-        ctx.setLineDash([]);
+        // 線分ごとに beginPath/stroke すると国境の長さ分だけ描画命令が
+        // 増えるので、色と破線の組み合わせごとにまとめて描く。
+        const borderGroups = {};
+        const addBorderSegment = (dashed, color, x1, y1, x2, y2) => {
+            const key = (dashed ? 'd|' : 's|') + color;
+            if (!borderGroups[key]) borderGroups[key] = { dashed, color, segs: [] };
+            borderGroups[key].segs.push(x1, y1, x2, y2);
+        };
         for (let y = 0; y < height; y++) {
             for (let x = 0; x < width; x++) {
                 const i = y * width + x;
@@ -5520,32 +5573,32 @@ function renderMap() {
                 const bottomOwner = (y < height - 1) ? ownerGrid[i + width] : -2;
 
                 // 宗主国とその傀儡国の間（同じ宗主国の傀儡国同士も含む）は
-                // 点線、それ以外は実線。破線状態の切替は変わった時だけ行う。
+                // 点線、それ以外は実線。
                 if (owner !== rightOwner) {
-                    const dashed = isPuppetBorder(owner, rightOwner, nationsById);
-                    if (dashed !== borderDashed) {
-                        ctx.setLineDash(dashed ? [2.5, 2] : []);
-                        borderDashed = dashed;
-                    }
-                    ctx.strokeStyle = getStrokeColor(owner, rightOwner);
-                    ctx.beginPath();
-                    ctx.moveTo(offsetX + (x + 1) * TILE_SIZE, offsetY + y * TILE_SIZE);
-                    ctx.lineTo(offsetX + (x + 1) * TILE_SIZE, offsetY + (y + 1) * TILE_SIZE);
-                    ctx.stroke();
+                    addBorderSegment(isPuppetBorder(owner, rightOwner, nationsById),
+                        getStrokeColor(owner, rightOwner),
+                        offsetX + (x + 1) * TILE_SIZE, offsetY + y * TILE_SIZE,
+                        offsetX + (x + 1) * TILE_SIZE, offsetY + (y + 1) * TILE_SIZE);
                 }
                 if (owner !== bottomOwner) {
-                    const dashed = isPuppetBorder(owner, bottomOwner, nationsById);
-                    if (dashed !== borderDashed) {
-                        ctx.setLineDash(dashed ? [2.5, 2] : []);
-                        borderDashed = dashed;
-                    }
-                    ctx.strokeStyle = getStrokeColor(owner, bottomOwner);
-                    ctx.beginPath();
-                    ctx.moveTo(offsetX + x * TILE_SIZE, offsetY + (y + 1) * TILE_SIZE);
-                    ctx.lineTo(offsetX + (x + 1) * TILE_SIZE, offsetY + (y + 1) * TILE_SIZE);
-                    ctx.stroke();
+                    addBorderSegment(isPuppetBorder(owner, bottomOwner, nationsById),
+                        getStrokeColor(owner, bottomOwner),
+                        offsetX + x * TILE_SIZE, offsetY + (y + 1) * TILE_SIZE,
+                        offsetX + (x + 1) * TILE_SIZE, offsetY + (y + 1) * TILE_SIZE);
                 }
             }
+        }
+        for (const key in borderGroups) {
+            const group = borderGroups[key];
+            ctx.setLineDash(group.dashed ? [2.5, 2] : []);
+            ctx.strokeStyle = group.color;
+            ctx.beginPath();
+            const segs = group.segs;
+            for (let s = 0; s < segs.length; s += 4) {
+                ctx.moveTo(segs[s], segs[s + 1]);
+                ctx.lineTo(segs[s + 2], segs[s + 3]);
+            }
+            ctx.stroke();
         }
         ctx.setLineDash([]);
     }
