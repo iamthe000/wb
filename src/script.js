@@ -215,6 +215,8 @@ function ensurePoliticalState(n) {
         n.leaderSince = year - Math.floor(Math.random() * span);
     }
     if (!Number.isFinite(n.dynastyGeneration)) n.dynastyGeneration = 1;
+    // 神の介入「指導者をパラノイアに」の状態。指導者交代まで続く。旧セーブではオフ。
+    if (typeof n.leaderParanoia !== 'boolean') n.leaderParanoia = false;
     n.factions = normalizeFactions(n.factions, n);
     return n;
 }
@@ -229,6 +231,7 @@ function applyRegimeChange(n, broad, detailed, sovereign, options = {}) {
     n.govType = detailed;
     n.regimeSince = year;
     n.leaderSince = year;
+    n.leaderParanoia = false; // 政体遷移＝指導者交代としてパラノイアは解ける
     if (options.ecoIdeology) n.ecoIdeology = options.ecoIdeology;
     if (Number.isFinite(options.stabilityDelta)) {
         n.stability = clamp(n.stability + options.stabilityDelta, 0, 100);
@@ -2145,6 +2148,17 @@ function setupInput() {
 
     document.getElementById('btn-command-attack').addEventListener('click', () => {
         openCommandAttackModal();
+    });
+
+    // 神の介入（停滞打破用）
+    [['btn-intervene-civil-war', 'civil-war'],
+     ['btn-intervene-paranoia', 'paranoia'],
+     ['btn-intervene-coup', 'coup'],
+     ['btn-intervene-crisis', 'crisis'],
+     ['btn-intervene-assassinate', 'assassinate'],
+     ['btn-intervene-liberate', 'liberate']].forEach(([id, kind]) => {
+        const el = document.getElementById(id);
+        if (el) el.addEventListener('click', () => interveneSelectedNation(kind));
     });
 
     document.getElementById('btn-command-attack-cancel').addEventListener('click', () => {
@@ -5794,6 +5808,20 @@ function handlePolitics(n) {
         f.military += atWar ? 0.55 : -0.18;
         f.populace += (n.stability < 50 ? 0.45 : -0.08) + (atWar ? 0.20 : 0);
         n.factions = normalizeFactions(f, n);
+        // パラノイアな指導者: 粛清と猜疑で安定・支持・正統性が削れ、軍部が肥大する。
+        if (n.leaderParanoia) {
+            n.stability = clamp(n.stability - 0.9, 0, 100);
+            n.regimeSupport = clamp(n.regimeSupport - 0.7, 0, 100);
+            n.legitimacy = clamp(n.legitimacy - 0.5, 0, 100);
+            const pf = { ...n.factions, military: n.factions.military + 0.8, reform: Math.max(0, n.factions.reform - 0.5) };
+            n.factions = normalizeFactions(pf, n);
+            if (Math.random() < 0.10) {
+                n.stability = clamp(n.stability - 6, 0, 100);
+                n.regimeSupport = clamp(n.regimeSupport - 4, 0, 100);
+                log(`粛清: ${n.name}の指導者${n.leader}が反逆の疑いで幹部を粛清しました。(安定度: -6)`, "log-war");
+                n.addHistory(`粛清: 指導者${n.leader}による幹部粛清`);
+            }
+        }
     }
 
     // 傀儡国の独立判定
@@ -5838,6 +5866,7 @@ function handlePolitics(n) {
         const oldLeader = n.leader;
         n.leader = n.generateLeaderName();
         n.leaderSince = year;
+        n.leaderParanoia = false; // パラノイアは前指導者の性格なので交代で解ける
         const isElection = profile.term > 0 && tenure >= profile.term;
         if ((n.sysDetailed.includes('君主') || n.sovereign === '君主')) n.dynastyGeneration++;
         if (n.sysBroad === '民主主義' && n.parties && n.parties.length > 0) {
@@ -8027,6 +8056,8 @@ function simulateTick() {
         
         // Grand Empire: Hated by everyone
         if (n.isGrandEmpire) change -= 2.0;
+        // パラノイアな指導者は相手を脅威とみなし、関係が毎年悪化する。
+        if (n.leaderParanoia) change -= 6;
 
         // 世界の緊張感による悪化
         change -= (worldTension / 20);
@@ -8086,6 +8117,8 @@ function simulateTick() {
         let warThreshold = isDefensiveNation(n) ? -85 : -50;
         // 政体の戦争傾向。軍事政権は開戦の敷居が低く、民主制は高い。
         warThreshold += (getRegimeProfile(n).war - 1) * 10;
+        // パラノイアな指導者は開戦の敷居が低い（閾値が高いほど開戦しやすい）。
+        if (n.leaderParanoia) warThreshold += 15;
         if (isDefensiveNation(n) && !isNeighbor(n, target)) warThreshold = -95;
         let isColdWar = false;
 
@@ -8133,7 +8166,7 @@ function simulateTick() {
 
         // 野心による開戦 (圧倒的有利な場合)
         let ambitionThreshold = 2.0;
-        let ambitionChance = 0.05 * getRegimeProfile(n).war;
+        let ambitionChance = 0.05 * getRegimeProfile(n).war * (n.leaderParanoia ? 2 : 1);
         if (n.isGrandEmpire) {
             ambitionThreshold = 1.2;
             ambitionChance = 0.2; // Very aggressive
@@ -11022,6 +11055,128 @@ function stealTerritory(winner, loser) {
     }
 }
 
+
+/**
+ * 神の介入（停滞打破用）。国家パネルから選択国へ直接作用する。
+ * 既存メカニクス（都市反乱・政変の派閥判定・独立宣言等）を使い、
+ * ログと国家履歴に残す。
+ */
+function syncInterventionButtons(n) {
+    const set = (id, disabled, title) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.disabled = !!disabled;
+        el.style.opacity = disabled ? '0.45' : '';
+        if (title) el.title = title;
+    };
+    const dead = !n || n.isDead;
+    set('btn-intervene-civil-war', dead || n.cities.length < 2 || activeScenario === 'TOTALLER_KRIEG',
+        n && n.cities.length < 2 ? '都市が2つ以上必要' : '不満の高い地方都市が蜂起して内戦になる');
+    set('btn-intervene-paranoia', dead || n.leaderParanoia,
+        n && n.leaderParanoia ? '既にパラノイア（指導者交代まで）' : '指導者が猜疑的になり外交・安定が悪化する（交代まで）');
+    set('btn-intervene-coup', dead, '派閥の力関係で決まる政変を即時起こす');
+    set('btn-intervene-crisis', dead, 'GDP・安定度・支持率が大きく落ちる');
+    set('btn-intervene-assassinate', dead, '指導者が暗殺され後継者が立つ。安定度が落ちる');
+    set('btn-intervene-liberate', dead || !n.isPuppet,
+        n && n.isPuppet ? '傀儡国を宗主国から独立させる' : '傀儡国ではない');
+}
+
+function interveneSelectedNation(kind) {
+    const n = nations.find(nat => nat.id === selectedNationId);
+    if (!n || n.isDead) return;
+    ensurePoliticalState(n);
+
+    if (kind === 'civil-war') {
+        if (activeScenario === 'TOTALLER_KRIEG' || n.cities.length < 2) return;
+        // 首都を除く不満の高い都市を、全体の約1/3まで蜂起させる（即時発火）。
+        const candidates = n.cities.slice(1).sort((a, b) => (b.unrest || 0) - (a.unrest || 0));
+        const count = Math.max(1, Math.floor(n.cities.length / 3));
+        const rebelling = candidates.slice(0, Math.min(count, candidates.length));
+        const before = nations.length;
+        log(`神の介入: ${n.name}で内戦の火種がまかれました。`, "log-war");
+        n.addHistory(`神の介入: 内戦を起こされる`);
+        triggerCityRebellion(n, rebelling);
+        if (nations.length === before) {
+            // 蜂起が成立しなかった場合は不満だけ高める。
+            n.stability = clamp(n.stability - 15, 0, 100);
+            rebelling.forEach(c => { c.unrest = 100; });
+            n.rebellionCooldown = 0;
+            log(`${n.name}では蜂起は不発に終わりましたが、地方の不満が極限まで高まりました。`, "log-war");
+        }
+    } else if (kind === 'paranoia') {
+        if (n.leaderParanoia) return;
+        n.leaderParanoia = true;
+        // 即時にも関係を少し悪化させる（宗主国・傀儡関係は除く）。
+        nations.forEach(other => {
+            if (other.isDead || other.id === n.id) return;
+            if ((n.isPuppet && n.masterId === other.id) || (other.isPuppet && other.masterId === n.id)) return;
+            if (n.relations[other.id] !== undefined) n.relations[other.id] = clamp(n.relations[other.id] - 10, -100, 100);
+        });
+        log(`神の介入: ${n.name}の指導者${n.leader}はパラノイアに陥り、周囲を敵と疑い始めました。`, "log-war");
+        n.addHistory(`神の介入: 指導者${n.leader}がパラノイアに`);
+    } else if (kind === 'coup') {
+        const oldName = n.name;
+        const oldGov = n.sysDetailed;
+        // 自然発生の政変と同じく、行き先は国内派閥で決まる。
+        let nextDetailed, nextSovereign;
+        if (isDemocracyAwakened && n.factions.reform >= 32 && Math.random() < 0.55) {
+            nextDetailed = '臨時政府'; nextSovereign = '国民';
+        } else if (n.tech < 2 && n.factions.conservative >= 38 && Math.random() < 0.4) {
+            nextDetailed = '貴族寡頭制'; nextSovereign = '貴族議会';
+        } else if (n.tech >= 2 && Math.random() < 0.22) {
+            nextDetailed = '一党優位制'; nextSovereign = '党';
+        } else if (n.factions.military >= 32 || Math.random() > 0.5) {
+            nextDetailed = '軍事評議会制'; nextSovereign = '軍部';
+        } else {
+            nextDetailed = '個人独裁制'; nextSovereign = '独裁者';
+        }
+        applyRegimeChange(n, '権威主義', nextDetailed, nextSovereign,
+            { stabilityDelta: -30, legitimacyDelta: -18 });
+        log(`神の介入: ${oldName}で政変が発生！ ${oldGov}から${n.sysDetailed}へ体制が変わり、${n.name}となりました。`, "log-war");
+        n.addHistory(`神の介入: 政変 ${oldGov} -> ${n.sysDetailed} (${oldName} -> ${n.name})`);
+        settleWarsAfterCoup(n);
+    } else if (kind === 'crisis') {
+        const gdpBefore = n.gdp;
+        n.gdp = Math.max(1, Math.floor(n.gdp * 0.7));
+        n.stability = clamp(n.stability - 20, 0, 100);
+        n.regimeSupport = clamp(n.regimeSupport - 15, 0, 100);
+        n.legitimacy = clamp(n.legitimacy - 10, 0, 100);
+        n.factions = normalizeFactions({ ...n.factions, populace: n.factions.populace + 8, reform: n.factions.reform + 4 }, n);
+        log(`神の介入: ${n.name}を経済危機が襲いました。GDP ${formatNum(gdpBefore)} -> ${formatNum(n.gdp)}、安定度-20。`, "log-war");
+        n.addHistory(`神の介入: 経済危機 (GDP ${formatNum(gdpBefore)} -> ${formatNum(n.gdp)})`);
+    } else if (kind === 'assassinate') {
+        const oldLeader = n.leader;
+        n.leader = n.generateLeaderName();
+        n.leaderSince = year;
+        n.leaderParanoia = false;
+        if ((n.sysDetailed.includes('君主') || n.sovereign === '君主')) n.dynastyGeneration++;
+        if (n.sysBroad === '民主主義' && n.parties && n.parties.length > 0) {
+            const largest = n.parties.reduce((a, b) => a.support > b.support ? a : b);
+            n.leaderParty = largest.name;
+        }
+        n.stability = clamp(n.stability - 15, 0, 100);
+        n.legitimacy = clamp(n.legitimacy - 8, 0, 100);
+        log(`神の介入: ${n.name}の指導者${oldLeader}が暗殺され、${n.leader}が後継者となりました。(安定度: -15)`, "log-war");
+        n.addHistory(`神の介入: 指導者暗殺 ${oldLeader} -> ${n.leader}`);
+        // 継承リスクの高い大国では、暗殺が内戦の引き金になり得る。
+        const profile = getRegimeProfile(n);
+        if (profile.succession >= 0.75 && n.stability < 45 && n.tiles.length >= 25
+            && n.cities.length >= 2 && activeScenario !== 'TOTALLER_KRIEG'
+            && Math.random() < profile.succession * 0.35) {
+            triggerSuccessionCivilWar(n);
+        }
+    } else if (kind === 'liberate') {
+        if (!n.isPuppet) return;
+        n.addHistory(`神の介入: 傀儡から解放される`);
+        declareIndependence(n);
+    } else {
+        return;
+    }
+    updateNationPanel();
+    mapDirty = true;
+    renderRevision++;
+}
+
 /**
  * UI & Utility
  */
@@ -11032,7 +11187,8 @@ function updateNationPanel() {
 
     document.getElementById('n-name').innerText = n.name + (n.isDead ? " (滅亡)" : "");
     document.getElementById('n-name').style.color = safeColor(n.color, '#ccc');
-    document.getElementById('n-leader').innerText = n.leader;
+    document.getElementById('n-leader').innerText = n.leader + (n.leaderParanoia ? '（パラノイア）' : '');
+    syncInterventionButtons(n);
     
     document.getElementById('n-eco').innerText = n.ecoIdeology || '-';
     document.getElementById('n-sys-broad').innerText = n.sysBroad || '-';
