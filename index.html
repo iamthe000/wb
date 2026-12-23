@@ -36,6 +36,14 @@
     <button onclick="document.getElementById('alliances-modal').style.display='none'" style="width:100%;">閉じる</button>
 </div>
 
+<div id="stats-modal" class="custom-modal" style="display:none; width:90%; max-width:800px;">
+    <h2>📈 世界統計</h2>
+    <div id="stats-summary" style="font-size:0.9em; line-height:1.6; white-space:pre-line;"></div>
+    <textarea id="stats-json" readonly style="width:100%; height:120px; margin-top:10px; font-size:0.75em; word-break:break-all;"></textarea>
+    <button id="btn-copy-stats" style="width:100%;">統計JSONをコピー</button>
+    <button onclick="document.getElementById('stats-modal').style.display='none'" style="width:100%;">閉じる</button>
+</div>
+
 <div id="rulebook-modal" class="custom-modal" style="display:none; width:90%; max-width:600px; font-size: 0.9em; line-height: 1.6;">
     <h2>ルールブック & システム詳細</h2>
     
@@ -172,6 +180,7 @@
             <div class="stat-row"><span>大国協調:</span> <span id="info-concert" style="font-weight:bold; color:#4db8ff;">非発足</span></div>
             <button id="btn-ranking">📊 国力ランキング</button>
             <button id="btn-alliances">🌐 同盟・国際機関</button>
+            <button id="btn-stats">📈 世界統計</button>
             <div class="map-mode-buttons" role="group" aria-label="地図モード">
                 <button type="button" class="btn-map-mode is-active" data-map-mode="political" aria-pressed="true">政治</button>
                 <button type="button" class="btn-map-mode" data-map-mode="terrain" aria-pressed="false">地形</button>

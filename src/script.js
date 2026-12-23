@@ -743,6 +743,231 @@ let cityNameMemory = {};
 const DEFAULT_NAME_INHERITANCE_LEVEL = 85;
 let nameInheritanceLevel = DEFAULT_NAME_INHERITANCE_LEVEL;
 
+// ---- 世界統計（統治コスト導入の第一段階: 観測のみ） ----
+// 拡大が常に得で終盤が一強で凍る問題に負のフィードバック（統治コスト）を
+// 入れる前に、まず分布を測るための年次記録。判定・バランスには一切使わず、
+// 乱数も消費しない（Math.random を呼ばない）ので、既存の挙動は変わらない。
+// governanceStage は統治コストの有効段階。0 = 未導入（観測のみ）。
+// 段階を上げる実装を入れたら、ここを上げて統計と比較できるようにする。
+const WORLD_STATS_VERSION = 1;
+const GOVERNANCE_COST_STAGE = 0;
+let worldSeed = null;
+let worldStats = freshWorldStats(null, 1);
+
+function freshWorldStats(seed, startedYear) {
+    return {
+        version: WORLD_STATS_VERSION,
+        governanceStage: GOVERNANCE_COST_STAGE,
+        seed: Number.isInteger(seed) ? seed : null,
+        startedYear: Number.isFinite(startedYear) ? startedYear : 1,
+        records: [],
+        currentOver50Streak: 0,
+        maxOver50Streak: 0,
+        hasExceeded50: false,
+        reMultipolarYear: null,
+        maxNationRatioEver: 0,
+        maxNationRatioYear: null
+    };
+}
+
+// シードは記録用。Math.random の消費順序を変えないため、
+// crypto / 時刻から作り、乱数列そのものには触らない。
+function generateWorldSeed() {
+    try {
+        const buf = new Uint32Array(1);
+        crypto.getRandomValues(buf);
+        return buf[0];
+    } catch (e) {
+        return (Date.now() ^ Math.floor(performance.now() * 1000)) >>> 0;
+    }
+}
+
+function percentileOf(sortedValues, q) {
+    if (!sortedValues.length) return 0;
+    const idx = Math.min(sortedValues.length - 1,
+        Math.max(0, Math.ceil(q * sortedValues.length) - 1));
+    return sortedValues[idx];
+}
+
+function medianOf(sortedValues) {
+    if (!sortedValues.length) return 0;
+    const mid = Math.floor(sortedValues.length / 2);
+    return sortedValues.length % 2
+        ? sortedValues[mid]
+        : (sortedValues[mid - 1] + sortedValues[mid]) / 2;
+}
+
+// 現在の世界のスナップショット。読み取りのみで、状態も乱数も変えない。
+function computeWorldStatsSnapshot() {
+    const living = nations.filter(n => !n.isDead);
+    const landTiles = getLandTileCount();
+    let maxNation = null;
+    let maxTiles = 0;
+    let independentCount = 0;
+    const cityCounts = [];
+    for (const n of living) {
+        const tiles = Array.isArray(n.tiles) ? n.tiles.length : 0;
+        if (tiles > maxTiles) { maxTiles = tiles; maxNation = n; }
+        if (!n.isPuppet) independentCount++;
+        cityCounts.push(Array.isArray(n.cities) ? n.cities.length : 0);
+    }
+    cityCounts.sort((a, b) => a - b);
+    return {
+        year,
+        maxNationRatio: landTiles > 0
+            ? Math.round((maxTiles / landTiles) * 10000) / 10000 : 0,
+        maxNationId: maxNation ? maxNation.id : -1,
+        maxNationTiles: maxTiles,
+        landTiles,
+        nationCount: living.length,
+        independentCount,
+        cityMax: cityCounts.length ? cityCounts[cityCounts.length - 1] : 0,
+        cityMedian: medianOf(cityCounts),
+        cityP90: percentileOf(cityCounts, 0.9)
+    };
+}
+
+// 年次記録。simulateTick の冒頭（その年の処理と乱数消費の前）で呼ぶ。
+function recordWorldStatsYear() {
+    if (!worldStats || !Array.isArray(worldStats.records)) {
+        worldStats = freshWorldStats(worldSeed, year);
+    }
+    const records = worldStats.records;
+    if (records.length && records[records.length - 1].year === year) return;
+    if (!nations.some(n => !n.isDead)) return;
+    const snap = computeWorldStatsSnapshot();
+    records.push(snap);
+    if (snap.maxNationRatio > 0.5) {
+        worldStats.hasExceeded50 = true;
+        worldStats.currentOver50Streak++;
+        if (worldStats.currentOver50Streak > worldStats.maxOver50Streak) {
+            worldStats.maxOver50Streak = worldStats.currentOver50Streak;
+        }
+    } else {
+        worldStats.currentOver50Streak = 0;
+        // 50%超を経験した後、40%未満へ戻った最初の年を再多極化とみなす。
+        if (worldStats.hasExceeded50 && worldStats.reMultipolarYear === null
+            && snap.maxNationRatio < 0.4) {
+            worldStats.reMultipolarYear = snap.year;
+        }
+    }
+    if (snap.maxNationRatio > worldStats.maxNationRatioEver) {
+        worldStats.maxNationRatioEver = snap.maxNationRatio;
+        worldStats.maxNationRatioYear = snap.year;
+    }
+}
+
+// セーブから読んだ統計を検証・補完する。旧セーブに無ければ空で補い、
+// シードは不明（null）のままにする。集計値は記録から再計算する。
+function normalizeWorldStats(value, legacySeed) {
+    const seed = value && Number.isInteger(value.seed) ? value.seed
+        : (Number.isInteger(legacySeed) ? legacySeed : null);
+    const stats = freshWorldStats(seed,
+        value && Number.isFinite(value.startedYear) ? value.startedYear : year);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return stats;
+    if (Number.isInteger(value.version) && value.version > 0) stats.version = value.version;
+    if (Number.isInteger(value.governanceStage) && value.governanceStage >= 0) {
+        stats.governanceStage = value.governanceStage;
+    }
+    if (Array.isArray(value.records)) {
+        stats.records = value.records
+            .filter(r => r && typeof r === 'object' && Number.isFinite(r.year))
+            .slice(-200000)
+            .map(r => ({
+                year: r.year,
+                maxNationRatio: clamp(toFiniteNumber(r.maxNationRatio, 0), 0, 1),
+                maxNationId: Number.isInteger(r.maxNationId) ? r.maxNationId : -1,
+                maxNationTiles: Math.max(0, Math.floor(toFiniteNumber(r.maxNationTiles, 0))),
+                landTiles: Math.max(0, Math.floor(toFiniteNumber(r.landTiles, 0))),
+                nationCount: Math.max(0, Math.floor(toFiniteNumber(r.nationCount, 0))),
+                independentCount: Math.max(0, Math.floor(toFiniteNumber(r.independentCount, 0))),
+                cityMax: Math.max(0, Math.floor(toFiniteNumber(r.cityMax, 0))),
+                cityMedian: Math.max(0, toFiniteNumber(r.cityMedian, 0)),
+                cityP90: Math.max(0, toFiniteNumber(r.cityP90, 0))
+            }));
+    }
+    for (const r of stats.records) {
+        if (r.maxNationRatio > 0.5) {
+            stats.hasExceeded50 = true;
+            stats.currentOver50Streak++;
+            stats.maxOver50Streak = Math.max(stats.maxOver50Streak, stats.currentOver50Streak);
+        } else {
+            stats.currentOver50Streak = 0;
+            if (stats.hasExceeded50 && stats.reMultipolarYear === null
+                && r.maxNationRatio < 0.4) {
+                stats.reMultipolarYear = r.year;
+            }
+        }
+        if (r.maxNationRatio > stats.maxNationRatioEver) {
+            stats.maxNationRatioEver = r.maxNationRatio;
+            stats.maxNationRatioYear = r.year;
+        }
+    }
+    return stats;
+}
+
+// コピー・共有用の統計オブジェクト。分布（中央値・上位分位）で見るための集計付き。
+function buildWorldStatsExport() {
+    const ratios = worldStats.records.map(r => r.maxNationRatio).sort((a, b) => a - b);
+    return {
+        statsVersion: worldStats.version,
+        governanceStage: worldStats.governanceStage,
+        seed: worldStats.seed,
+        scenario: activeScenario,
+        mapSize: width,
+        startedYear: worldStats.startedYear,
+        currentYear: year,
+        summary: {
+            yearsRecorded: worldStats.records.length,
+            maxNationRatioMedian: Math.round(medianOf(ratios) * 10000) / 10000,
+            maxNationRatioP90: Math.round(percentileOf(ratios, 0.9) * 10000) / 10000,
+            maxNationRatioEver: worldStats.maxNationRatioEver,
+            maxNationRatioYear: worldStats.maxNationRatioYear,
+            maxOver50Streak: worldStats.maxOver50Streak,
+            currentOver50Streak: worldStats.currentOver50Streak,
+            reMultipolarYear: worldStats.reMultipolarYear
+        },
+        current: computeWorldStatsSnapshot(),
+        records: worldStats.records
+    };
+}
+
+function openWorldStatsModal() {
+    const modal = document.getElementById('stats-modal');
+    if (!modal) return;
+    const data = buildWorldStatsExport();
+    const pct = v => (v * 100).toFixed(1) + '%';
+    const lines = [
+        `記録年数: ${data.summary.yearsRecorded}年（第${data.startedYear}年〜第${data.currentYear}年）`,
+        `シード: ${data.seed === null ? '不明（旧セーブ）' : data.seed}`,
+        `統計バージョン: ${data.statsVersion} / 統治コスト段階: ${data.governanceStage}（0=未導入・観測のみ）`,
+        `現在の最大国家比率: ${pct(data.current.maxNationRatio)}（国家${data.current.nationCount}・独立${data.current.independentCount}）`,
+        `最大国家比率の中央値: ${pct(data.summary.maxNationRatioMedian)} / 90パーセンタイル: ${pct(data.summary.maxNationRatioP90)}`,
+        `最大国家比率の最高: ${pct(data.summary.maxNationRatioEver)}`
+            + (data.summary.maxNationRatioYear === null ? '' : `（第${data.summary.maxNationRatioYear}年）`),
+        `50%超の最長連続: ${data.summary.maxOver50Streak}年（現在 ${data.summary.currentOver50Streak}年）`,
+        `再多極化した年: ${data.summary.reMultipolarYear === null ? 'まだ' : '第' + data.summary.reMultipolarYear + '年'}`,
+        `都市数分布（現在）: 最大${data.current.cityMax} / 中央値${data.current.cityMedian} / 90パーセンタイル${data.current.cityP90}`
+    ];
+    document.getElementById('stats-summary').innerText = lines.join('\n');
+    document.getElementById('stats-json').value = JSON.stringify(data);
+    modal.style.display = 'block';
+}
+
+async function copyWorldStatsJson() {
+    const el = document.getElementById('stats-json');
+    if (!el) return;
+    el.value = JSON.stringify(buildWorldStatsExport());
+    try {
+        await navigator.clipboard.writeText(el.value);
+        log("世界統計のJSONをコピーしました。", "log-info");
+    } catch (e) {
+        el.focus();
+        el.select();
+        log("自動コピーできませんでした。選択したJSONを手動でコピーしてください。", "log-info");
+    }
+}
+
 const CLIMATE_INFO = [
     { name: '海洋', color: '#173b59' },
     { name: '熱帯', color: '#24a148' },
@@ -1815,6 +2040,8 @@ function initGrid(size) {
     fixedProperNamePlaces = [];
     regionNameMemory = {};
     cityNameMemory = {};
+    worldSeed = null;
+    worldStats = freshWorldStats(null, 1);
     isDrawing = true;
     year = 1;
     renderRevision++;
@@ -2385,6 +2612,13 @@ function setupInput() {
 
     document.getElementById('btn-alliances').addEventListener('click', () => {
         openAlliancesModal();
+    });
+
+    document.getElementById('btn-stats').addEventListener('click', () => {
+        openWorldStatsModal();
+    });
+    document.getElementById('btn-copy-stats').addEventListener('click', () => {
+        copyWorldStatsJson();
     });
 
     // Save/Load
@@ -3374,6 +3608,8 @@ function generateWorld() {
     document.getElementById('sim-panel').style.display = 'block';
 
     activeScenario = currentScenario;
+    worldSeed = generateWorldSeed();
+    worldStats = freshWorldStats(worldSeed, year);
     isDemocracyAwakened = (activeScenario === 'TOTALLER_KRIEG' || activeScenario === 'GRACEFUL_US' || activeScenario === 'MEGA_NATIONS');
     isSocialismSprouted = (activeScenario === 'TOTALLER_KRIEG' || activeScenario === 'GRACEFUL_US' || activeScenario === 'MEGA_NATIONS');
 
@@ -7623,6 +7859,8 @@ function simulateDomesticPolitics(n) {
 }
 
 function simulateTick() {
+    // 世界統計の年次記録（観測のみ。その年の処理・乱数消費の前に測る）。
+    recordWorldStatsYear();
     // 各国の政策ツリーを年次シミュレーションに接続する。
     simulatePolicyTrees();
 
@@ -12280,7 +12518,9 @@ function saveGame() {
         concertDuration,
         concertMembers,
         partitionPacts,
-        pactIdCounter
+        pactIdCounter,
+        worldSeed,
+        worldStats
     };
     
     const blob = new Blob([JSON.stringify(saveData)], {type: 'application/octet-stream'});
@@ -12655,6 +12895,9 @@ function loadGame(file) {
             organizations = loadedOrganizations;
             orgIdCounter = nextIdAfter(organizations, data.orgIdCounter);
             year = toFiniteNumber(data.year, 1);
+            // 世界統計・シード。旧セーブには無いので空・不明で補う。
+            worldStats = normalizeWorldStats(data.worldStats, data.worldSeed);
+            worldSeed = worldStats.seed;
             worldTension = clamp(toFiniteNumber(data.worldTension, 0), 0, 100);
             hasExperiencedHighWorldTension = data.hasExperiencedHighWorldTension !== undefined
                 ? data.hasExperiencedHighWorldTension === true
