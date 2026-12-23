@@ -168,6 +168,32 @@ const REGIME_PROFILES = {
     '暫定政府':       { gov: 43, drift: -0.05, war: 0.90, diplomacy: 0.85, economy: 0.85, repression: 0.50, reform: 0.80, succession: 0.60, term: 2 },
     '暫定統治機構':   { gov: 44, drift: -0.05, war: 0.85, diplomacy: 0.85, economy: 0.86, repression: 0.55, reform: 0.70, succession: 0.60, term: 2 }
 };
+// 指導者の性格。パラノイア（神の介入）と同じく指導者交代まで続く一時状態で、
+// 交代のたびに一定確率で自然発生する。効果は開戦・改革・統治の各判定に接続する。
+const LEADER_TRAITS = {
+    WARLIKE:  { label: '好戦的', warThreshold: 8, ambitionMul: 1.8, relationDrift: -2 },
+    REFORMER: { label: '改革派', reformMul: 2.2, legitimacyDrift: 0.25 },
+    CAPABLE:  { label: '有能', governanceBonus: 6, stabilityDrift: 0.25, economyMul: 1.06 }
+};
+function rollLeaderTrait(n) {
+    // 軍部・改革派が強い国ほど、それに沿った性格が出やすい。
+    const f = n.factions || {};
+    const weights = [
+        ['WARLIKE', 0.10 + Math.max(0, (f.military ?? 25) - 25) * 0.004],
+        ['REFORMER', 0.10 + Math.max(0, (f.reform ?? 25) - 25) * 0.004],
+        ['CAPABLE', 0.12]
+    ];
+    let roll = Math.random();
+    for (const [key, w] of weights) {
+        if (roll < w) return key;
+        roll -= w;
+    }
+    return null;
+}
+function leaderTraitOf(n) {
+    return (n && LEADER_TRAITS[n.leaderTrait]) || null;
+}
+
 const REGIME_FALLBACK = {
     '民主主義': REGIME_PROFILES['議院内閣制'],
     '権威主義': REGIME_PROFILES['絶対君主制'],
@@ -217,6 +243,8 @@ function ensurePoliticalState(n) {
     if (!Number.isFinite(n.dynastyGeneration)) n.dynastyGeneration = 1;
     // 神の介入「指導者をパラノイアに」の状態。指導者交代まで続く。旧セーブではオフ。
     if (typeof n.leaderParanoia !== 'boolean') n.leaderParanoia = false;
+    // 指導者の性格（好戦的・改革派・有能）。交代時に抽選され、旧セーブでは無し。
+    if (!LEADER_TRAITS[n.leaderTrait]) n.leaderTrait = null;
     n.factions = normalizeFactions(n.factions, n);
     return n;
 }
@@ -232,6 +260,7 @@ function applyRegimeChange(n, broad, detailed, sovereign, options = {}) {
     n.regimeSince = year;
     n.leaderSince = year;
     n.leaderParanoia = false; // 政体遷移＝指導者交代としてパラノイアは解ける
+    n.leaderTrait = rollLeaderTrait(n); // 新指導者の性格を抽選する
     if (options.ecoIdeology) n.ecoIdeology = options.ecoIdeology;
     if (Number.isFinite(options.stabilityDelta)) {
         n.stability = clamp(n.stability + options.stabilityDelta, 0, 100);
@@ -312,6 +341,23 @@ const POLICY_TREE_THEMES = [
 
 function policyCompatibility(n, option, stable = false) {
     let score = 0;
+    // 効果の効用: 現在不足しているものほど、埋める効果を高く評価する。
+    // 安定が崩れている国は安定効果を、産業が弱い国は産業効果を優先し、
+    // GDPが小さい国ほどGDP効果の相対価値を大きく見る。負の効果は
+    // 不足が深刻な項目ほど重く罰する。
+    const eff = option.effects || {};
+    const need = (value, target) => clamp((target - value) / target, 0, 1);
+    if (eff.stability) score += eff.stability * (0.25 + need(n.stability ?? 50, 80) * 1.1);
+    if (eff.industry) score += eff.industry * (0.2 + need(n.industry ?? 0, 90) * 0.8);
+    if (eff.governance) score += eff.governance * (0.2 + need(n.governance ?? 50, 85) * 0.8);
+    if (eff.gdp) score += eff.gdp * (0.012 + 900 / Math.max(300, (n.gdp ?? 0) + 900) * 0.05);
+    if (eff.unrest) score += -eff.unrest * (0.1 + clamp((n.unrest ?? 0) / 100, 0, 1) * 0.6);
+    if (eff.soldiers) {
+        const soldierRatio = (n.soldiers ?? 0) / Math.max(1, n.pop ?? 1);
+        const atWar = (n.atWarWith || []).length > 0;
+        score += eff.soldiers * 100 * (atWar ? 0.55 : 0.12) * (soldierRatio < 0.05 ? 1.4 : 0.5);
+    }
+    if (eff.relations) score += eff.relations * ((n.atWarWith || []).length > 0 ? 0.3 : 0.12);
     if (option.tags.includes('democratic') && n.sysBroad === '民主主義') score += 5;
     if (option.tags.includes('authoritarian') && n.sysBroad !== '民主主義') score += 4;
     if (option.tags.includes('social') && (n.isSocialist?.() || n.ecoIdeology?.includes('計画') || n.ecoIdeology?.includes('協同'))) score += 5;
@@ -3811,7 +3857,8 @@ class Nation {
 
     getMilitaryPower() {
         // 軍事力計算式: 兵数 * 質 * 装備 * (戦車ボーナス)
-        let tankBonus = 1 + (this.tanks * 0.05);
+        // 戦車倍率は上限付き（旧仕様は無制限で、100年で軍事力6倍になり得た）。
+        let tankBonus = 1 + Math.min(1.5, this.tanks * 0.05);
         let base = this.soldiers * this.soldierQuality * this.equipQuality * tankBonus * (1 + this.tech * 0.5);
         if (this.isGrandEmpire) base *= 5.0; // Monster buff
         if (isDefensiveNation(this)) base *= 1.8;
@@ -5786,7 +5833,8 @@ function handlePolitics(n) {
     ensurePoliticalState(n);
     const profile = getRegimeProfile(n);
     // 統治安定度は詳細政体の性格・技術・正統性で決まる。
-    n.governance = clamp(profile.gov + (n.tech * 5) + n.legitimacy * 0.08, 0, 100);
+    n.governance = clamp(profile.gov + (n.tech * 5) + n.legitimacy * 0.08
+        + (leaderTraitOf(n)?.governanceBonus || 0), 0, 100);
 
     // 体制支持率・正統性・国内派閥の年次更新。
     // 支持は安定と統治で回復し、戦争と抑圧で削れる。正統性は支持より
@@ -5808,6 +5856,13 @@ function handlePolitics(n) {
         f.military += atWar ? 0.55 : -0.18;
         f.populace += (n.stability < 50 ? 0.45 : -0.08) + (atWar ? 0.20 : 0);
         n.factions = normalizeFactions(f, n);
+        // 改革派・有能な指導者は正統性・安定をゆっくり押し上げる。
+        if (leaderTraitOf(n)?.legitimacyDrift) {
+            n.legitimacy = clamp(n.legitimacy + leaderTraitOf(n).legitimacyDrift, 0, 100);
+        }
+        if (leaderTraitOf(n)?.stabilityDrift) {
+            n.stability = clamp(n.stability + leaderTraitOf(n).stabilityDrift, 0, 100);
+        }
         // パラノイアな指導者: 粛清と猜疑で安定・支持・正統性が削れ、軍部が肥大する。
         if (n.leaderParanoia) {
             n.stability = clamp(n.stability - 0.9, 0, 100);
@@ -5867,6 +5922,7 @@ function handlePolitics(n) {
         n.leader = n.generateLeaderName();
         n.leaderSince = year;
         n.leaderParanoia = false; // パラノイアは前指導者の性格なので交代で解ける
+        n.leaderTrait = rollLeaderTrait(n); // 新指導者の性格（好戦的・改革派・有能・無し）
         const isElection = profile.term > 0 && tenure >= profile.term;
         if ((n.sysDetailed.includes('君主') || n.sovereign === '君主')) n.dynastyGeneration++;
         if (n.sysBroad === '民主主義' && n.parties && n.parties.length > 0) {
@@ -5972,7 +6028,10 @@ function handlePolitics(n) {
         n.cities.forEach(city => {
             // 共和制(民主主義)の国は反乱確率を極端に下げる (0.005 -> 0.00005)
             // また、必要な不満度も引き上げる (75 -> 90)
+            // 不満が閾値を超えた分だけ確率が逓増する（圧力の蓄積）。
+            // 閾値ちょうどでは従来水準、+25で約10倍になる。
             let rebelChance = (n.sysBroad === '民主主義') ? 0.00005 : 0.005;
+            rebelChance *= 1 + Math.max(0, city.unrest - 75) * 0.36;
             // 正統性が高いほど反乱は起きにくく、抑圧は表面化を遅らせる。
             rebelChance *= Math.max(0.25, 1.45 - n.legitimacy / 90)
                 * (1 - profile.repression * 0.45)
@@ -6022,6 +6081,13 @@ function handlePolitics(n) {
         coupThreshold -= 10;
     }
 
+    // 安定度が閾値を下回った分だけ政変確率が逓増する。
+    // 閾値付近では従来水準、安定度10水準では年数%（平均20〜40年）になる。
+    if (n.stability < coupThreshold) {
+        coupChance *= 1 + (coupThreshold - n.stability) * 0.22;
+        if (n.stability < 20) coupChance *= 1.5;
+        if (n.legitimacy < 25) coupChance *= 1.3;
+    }
     if (n.stability < coupThreshold && Math.random() < coupChance) {
         // 徹底抗戦モードの枢軸国・連合国は政変不可
         if (activeScenario === 'TOTALLER_KRIEG' && (n.name === '枢軸国' || n.name === '連合国')) return;
@@ -6057,12 +6123,14 @@ function handlePolitics(n) {
     // 政体の改革しやすさで確率と必要な安定度が変わる。
     const demoShare = regimeExposureShare(n, '民主主義');
     const demoBase = isDemocracyDefeated ? 0.00005 : 0.001;
-    const demoChance = Math.min(0.012, demoBase
+    const demoChance = Math.min(0.03, demoBase * (leaderTraitOf(n)?.reformMul || 1)
         * (0.35 + n.factions.reform / 22)
         * (1 + demoShare * 2.2)
         * (0.35 + profile.reform)
         * (n.tech >= 4 ? 1.5 : 1));
-    const demoStabilityNeed = demoShare >= 0.4 ? 68 : 80;
+    // 改革派が強い国は、安定度がやや低くても民主化圧力が表面化する。
+    const demoStabilityNeed = (demoShare >= 0.4 ? 68 : 80)
+        - Math.max(0, (n.factions.reform - 35)) * 0.35;
     if (isDemocracyAwakened && n.sysBroad !== '民主主義' && n.tech >= 3
         && n.stability > demoStabilityNeed && Math.random() < demoChance) {
         if (activeScenario === 'TOTALLER_KRIEG' && n.name === '枢軸国') return;
@@ -6086,7 +6154,8 @@ function handlePolitics(n) {
     // 立憲君主制には進めない（島国の先行立憲化だけが例外）。
     if (n.sysBroad === '権威主義' && n.tech >= 2 && n.stability > 65
         && n.factions.reform >= 26
-        && Math.random() < 0.0016 * (0.4 + profile.reform) * (n.factions.reform / 30)) {
+        && Math.random() < 0.0016 * (0.4 + profile.reform) * (n.factions.reform / 30)
+            * (leaderTraitOf(n)?.reformMul || 1)) {
         const reformMap = {
             '絶対君主制': isDemocracyAwakened ? ['立憲君主制', '君主'] : ['選挙君主制', '君主'],
             '選挙君主制': isDemocracyAwakened ? ['立憲君主制', '君主'] : null,
@@ -6621,8 +6690,8 @@ function triggerCityRebellion(n, cities) {
         }
     }
 
-    rebel.rebellionCooldown = 200; // 初期無敵状態
-    n.rebellionCooldown = 200; // 親国も一定期間再発防止
+    rebel.rebellionCooldown = 40; // 建国直後の再反乱を抑える（旧200年は長すぎた）
+    n.rebellionCooldown = 25; // 親国も一定期間再発防止（旧200年から短縮）
     rebel.color = `hsl(${Math.random()*360}, 80%, 40%)`;
     rebel.tech = n.tech;
     rebel.religion = n.religion;
@@ -7658,7 +7727,7 @@ function simulateTick() {
         // GDP成長: 工業力と人口、技術（人口依存度を下げる）
         const domesticBonus = isIsolationistNation(n) ? 1.75 : 1;
         n.gdp += ((n.industry * 2) + (n.pop * 0.002) * (1 + n.tech)) * domesticBonus
-            * getRegimeProfile(n).economy;
+            * getRegimeProfile(n).economy * (leaderTraitOf(n)?.economyMul || 1);
         if (isIsolationistNation(n)) {
             n.industry += 0.25;
             n.stability = Math.min(100, n.stability + 0.12);
@@ -7668,11 +7737,26 @@ function simulateTick() {
         let milBudget = n.gdp * 0.1;
         if (n.atWarWith.length > 0) milBudget = n.gdp * 0.3; // 戦時体制
 
-        // 兵士雇用 / 維持
+        // 兵士雇用 / 維持。補充は人口・GDPに比例し、大国ほど速く立て直す。
+        // 維持費が軍事予算を超える分は兵力が少しずつ目減りする。
         let desiredSoldiers = Math.floor(n.pop * (isIsolationistNation(n) ? 0.08 : 0.05)); // 人口の5%が上限目安
+        const recruitRate = Math.max(10, Math.floor(n.pop * 0.004 + n.gdp * 0.01));
         if (n.soldiers < desiredSoldiers && milBudget > 0) {
-            n.soldiers += 10;
-            milBudget -= 10;
+            const recruited = Math.min(desiredSoldiers - n.soldiers, recruitRate);
+            n.soldiers += recruited;
+            milBudget -= recruited * 0.5;
+        }
+        const upkeep = n.soldiers * 0.002 + n.tanks * 2 + n.ships * 3;
+        if (upkeep > Math.max(50, n.gdp * 0.35)) {
+            // 維持できない装備・兵力は退役・廃棄される（無限蓄積の防止）。
+            n.soldiers = Math.floor(n.soldiers * 0.99);
+            if (n.tanks > 0 && Math.random() < 0.3) n.tanks--;
+            if (n.ships > 0 && Math.random() < 0.3) n.ships--;
+        }
+        // industry には人口・技術に応じた上限があり、上限付近では伸びが鈍る。
+        const industryCap = 40 + n.tech * 45 + Math.min(80, n.tiles.length * 0.35);
+        if (n.industry > industryCap) {
+            n.industry = Math.max(industryCap, n.industry * 0.995);
         }
         
         // 技術発展 / 戦車製造
@@ -7689,7 +7773,9 @@ function simulateTick() {
                 log(`${n.name}の技術レベルが「${TECH_LEVELS[n.tech]}」に向上しました！`, "log-info");
             }
         }
-        if (n.tech >= 2 && milBudget > 100) {
+        // 戦車・艦船にも産業規模に応じた保有上限を設ける。
+        const tankCap = Math.floor(20 + n.industry * 1.6 + n.tiles.length * 0.4);
+        if (n.tech >= 2 && milBudget > 100 && n.tanks < tankCap) {
             n.tanks++;
             milBudget -= 50;
         }
@@ -7698,7 +7784,8 @@ function simulateTick() {
         const navalTechReady = isIsolationistNation(n) ? n.tech >= 1 : n.tech >= 2;
         const navalBudget = isIsolationistNation(n) ? 80 : 150;
         const navalTarget = isIsolationistNation(n) ? 12 + n.tech * 12 : 0;
-        if (navalTechReady && milBudget > navalBudget && n.isCoastal() && (isIsolationistNation(n) ? n.ships < navalTarget : true)) {
+        const shipCap = Math.floor(15 + n.industry * 0.9 + n.tiles.length * 0.25);
+        if (navalTechReady && milBudget > navalBudget && n.isCoastal() && n.ships < shipCap && (isIsolationistNation(n) ? n.ships < navalTarget : true)) {
             n.ships++;
             milBudget -= isIsolationistNation(n) ? 60 : 100;
         }
@@ -7719,6 +7806,9 @@ function simulateTick() {
         // Skip normal diplomacy
         return; 
     }
+
+    // 同盟ブロックから滅亡国を除去し、盟主継承を行う。
+    cleanupAlliances();
 
     // 国際機関の管理と効果
     manageInternationalOrganizations();
@@ -7967,6 +8057,15 @@ function simulateTick() {
         maintainAlliances(n);
         tryFormAlliance(n);
 
+        // 和平判定: 交戦ペア全件を、対象選択や早期returnより前に判定する。
+        // 二重判定を避けるため小さいID側からだけ呼ぶ。
+        [...n.atWarWith].forEach(enemyId => {
+            if (n.id > enemyId) return;
+            const enemy = nations.find(other => other.id === enemyId);
+            if (enemy && !enemy.isDead) evaluatePeacePair(n, enemy);
+        });
+        if (n.isDead) return;
+
         // 本土所在島を占領している国は、島国の最優先開戦対象にする。
         // 通常のランダム選択に任せると、関係が良い国を引いたターンは
         // 防衛戦が先送りされるため、該当国を必ず選ぶ。
@@ -8058,6 +8157,7 @@ function simulateTick() {
         if (n.isGrandEmpire) change -= 2.0;
         // パラノイアな指導者は相手を脅威とみなし、関係が毎年悪化する。
         if (n.leaderParanoia) change -= 6;
+        if (leaderTraitOf(n)?.relationDrift) change += leaderTraitOf(n).relationDrift;
 
         // 世界の緊張感による悪化
         change -= (worldTension / 20);
@@ -8119,6 +8219,7 @@ function simulateTick() {
         warThreshold += (getRegimeProfile(n).war - 1) * 10;
         // パラノイアな指導者は開戦の敷居が低い（閾値が高いほど開戦しやすい）。
         if (n.leaderParanoia) warThreshold += 15;
+        if (leaderTraitOf(n)?.warThreshold) warThreshold += leaderTraitOf(n).warThreshold;
         if (isDefensiveNation(n) && !isNeighbor(n, target)) warThreshold = -95;
         let isColdWar = false;
 
@@ -8166,7 +8267,8 @@ function simulateTick() {
 
         // 野心による開戦 (圧倒的有利な場合)
         let ambitionThreshold = 2.0;
-        let ambitionChance = 0.05 * getRegimeProfile(n).war * (n.leaderParanoia ? 2 : 1);
+        let ambitionChance = 0.05 * getRegimeProfile(n).war * (n.leaderParanoia ? 2 : 1)
+            * (leaderTraitOf(n)?.ambitionMul || 1);
         if (n.isGrandEmpire) {
             ambitionThreshold = 1.2;
             ambitionChance = 0.2; // Very aggressive
@@ -8254,63 +8356,7 @@ function simulateTick() {
             n.relations[target.id] = -100;
             declareWar(n, target, false, true);
         }
-        // 和平判定
-        else if (n.atWarWith.includes(target.id)) {
-            n.aiWarWeariness = Math.min(100, (n.aiWarWeariness || 0) + 1.5);
-            target.aiWarWeariness = Math.min(100, (target.aiWarWeariness || 0) + 1.5);
-            if (isDefensiveNation(n) && n.isolationWarTargets && n.isolationWarTargets[target.id] && !hasForeignTerritoryOnHomeIsland(n, target)) {
-                concludePeace(n, target, 'ISLAND_EXPEL');
-                delete n.isolationWarTargets[target.id];
-                if (target.isolationWarTargets) delete target.isolationWarTargets[n.id];
-                return;
-            }
-            let peaceChance = (activeScenario === 'MEGA_NATIONS') ? 0.03 : 0.005; // 基礎和平確率 (大規模国家モードでは講和しやすくする)
-            const warDuration = getWarDuration(n, target);
-            if (isMegaNations) {
-                // 大国同士の戦争は短期間で国家の存亡を決めず、長期化するほど厭戦から交渉へ向かう。
-                if (warDuration >= 6) peaceChance += 0.04;
-                if (warDuration >= 12) peaceChance += 0.08;
-                if (n.stability < 45 || target.stability < 45) peaceChance += 0.06;
-            }
-            if (n.relations[target.id] > -20) peaceChance += 0.02;
-            peaceChance += (n.aiWarWeariness + target.aiWarWeariness) / 1800;
-            if (n.stability < 50 || target.stability < 50) peaceChance += 0.03;
-            
-            // 地形による和平確率の上昇 (山や川が境界だと膠着しやすい)
-            const comp = getBoundaryComposition(n, target);
-            let roughTerrainRatio = 0;
-            if (comp.total > 0) {
-                roughTerrainRatio = (comp.mountain + comp.river) / comp.total;
-                if (roughTerrainRatio > 0.4) {
-                    peaceChance += 0.05; // 境界の40%以上が険しい地形で和平しやすくなる
-                }
-            }
-
-            // 開戦直後の超早期講和を抑える: 戦争期間が短いうちは和平確率を
-            // 大きく割り引き、6年かけて本来の確率に戻す (完全にはゼロにしない)
-            const durationFactor = Math.max(0.05, Math.min(1, warDuration / 6));
-            peaceChance *= durationFactor;
-
-            if (Math.random() < peaceChance) {
-                // 終戦形式は、和平を提案した側ではなく戦争全体の国力差で決める。
-                // これにより弱体化した側の判定順で、圧勝側が白紙講和することを防ぐ。
-                const { ratio } = getPeacePowerRatio(n, target);
-
-                if (activeScenario === 'MEGA_NATIONS') {
-                    // 大規模国家モードでは、お互い最後まで殲滅しあう絶滅戦争を少なくし、一部割譲や一部の傀儡化などで終戦しやすくする
-                    const loser = getPeacePowerRatio(n, target).weaker;
-                    const rMax = ratio;
-                    
-                    const type = rMax > 3.0
-                        ? (warDuration >= 24 && loser.stability < 20 && loser.cities.length >= 2
-                            ? 'PUPPET' : (Math.random() < 0.55 ? 'ANNEX_BORDER' : 'PARTIAL_PEACE'))
-                        : choosePeaceTypeByPower(n, target, warDuration, roughTerrainRatio);
-                    concludePeace(n, target, type);
-                } else {
-                    concludePeace(n, target, choosePeaceTypeByPower(n, target, warDuration, roughTerrainRatio));
-                }
-            }
-        }
+        // 和平判定は evaluatePeacePair で交戦ペア全件を毎年判定する（下記）。
     });
 
     // 3. 戦争フェーズ
@@ -8834,53 +8880,55 @@ function establishUnitedNations() {
     isUnitedNationsEstablished = true;
 }
 
-function isNeighbor(n1, n2) {
-    // 重いので簡易判定: 領土の中心距離などではなく、実際のグリッド走査は重すぎる。
-    // ここでは「戦争中なら強制的に接触ありとみなす」または簡易的なランダムチェック
-    // 正確にするなら境界線リストを持つべきだが、今回はランダムピックで代用
-    for(let i=0; i<50; i++) {
-        let tile = n1.tiles[Math.floor(Math.random() * n1.tiles.length)];
-        if (tile === undefined) continue;
-        let cx = tile % width;
-        let cy = Math.floor(tile / width);
-        let found = false;
-        [[0,1],[0,-1],[1,0],[-1,0]].forEach(([dx, dy]) => {
-            let nx=cx+dx, ny=cy+dy;
-            if(nx>=0 && nx<width && ny>=0 && ny<height) {
-                let nIdx = ny*width+nx;
-                if(ownerGrid[nIdx] === n2.id) found = true;
-            }
-        });
-        if(found) return true;
+// 国境の隣接関係キャッシュ。ownerGridを1回走査して全国家ペアの
+// 接触辺数と地形構成を作り、年が変わるか地図が汚れるまで再利用する。
+// 旧仕様はタイル50個のランダム抽出で、大国ほど接触を見失っていた。
+let borderCache = null;
+let borderCacheYear = -1;
+function getBorderCache() {
+    if (borderCache && borderCacheYear === year && !mapDirty) return borderCache;
+    const pairs = new Map(); // "minId-maxId" -> {edges, mountain, river}
+    for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+            const idx = y * width + x;
+            const owner = ownerGrid[idx];
+            if (owner === -1) continue;
+            // 右と下だけ見れば全ての辺を1回ずつ数えられる。
+            if (x + 1 < width) addBorderEdge(pairs, owner, ownerGrid[idx + 1], idx + 1);
+            if (y + 1 < height) addBorderEdge(pairs, owner, ownerGrid[idx + width], idx + width);
+        }
     }
-    return false;
+    borderCache = pairs;
+    borderCacheYear = year;
+    return pairs;
+}
+function addBorderEdge(pairs, a, b, tileIdx) {
+    if (b === -1 || a === b) return;
+    const key = a < b ? `${a}-${b}` : `${b}-${a}`;
+    let entry = pairs.get(key);
+    if (!entry) { entry = { edges: 0, mountain: 0, river: 0 }; pairs.set(key, entry); }
+    entry.edges++;
+    const type = grid[tileIdx];
+    if (type === 2) entry.mountain++;
+    else if (type === 3) entry.river++;
+}
+function getBorderEntry(n1, n2) {
+    if (!n1 || !n2 || n1.id === n2.id) return null;
+    const key = n1.id < n2.id ? `${n1.id}-${n2.id}` : `${n2.id}-${n1.id}`;
+    return getBorderCache().get(key) || null;
+}
+function isNeighbor(n1, n2) {
+    const entry = getBorderEntry(n1, n2);
+    return !!entry && entry.edges > 0;
 }
 
 /**
  * 境界線の地形構成を取得
  */
 function getBoundaryComposition(n1, n2) {
-    let counts = {mountain: 0, river: 0, total: 0};
-    const samples = Math.min(n1.tiles.length, 100);
-    for(let i=0; i<samples; i++) {
-        let tile = n1.tiles[Math.floor(Math.random() * n1.tiles.length)];
-        if (tile === undefined) continue;
-        let cx = tile % width;
-        let cy = Math.floor(tile / width);
-        [[0,1],[0,-1],[1,0],[-1,0]].forEach(([dx, dy]) => {
-            let nx=cx+dx, ny=cy+dy;
-            if(nx>=0 && nx<width && ny>=0 && ny<height) {
-                let nIdx = ny*width+nx;
-                if(ownerGrid[nIdx] === n2.id) {
-                    counts.total++;
-                    const type = grid[nIdx];
-                    if (type === 2) counts.mountain++;
-                    else if (type === 3) counts.river++;
-                }
-            }
-        });
-    }
-    return counts;
+    const entry = getBorderEntry(n1, n2);
+    if (!entry) return { mountain: 0, river: 0, total: 0 };
+    return { mountain: entry.mountain, river: entry.river, total: entry.edges };
 }
 
 function getWarDuration(n1, n2) {
@@ -8899,7 +8947,25 @@ function getNationPowerScore(nation) {
 }
 
 // 講和後の停戦期間。旧セーブには truces が無いため、欠けていても壊れないよう読む。
+// 条件が重い講和ほど停戦は長く、関係値の下限も型ごとに決める。
 const TRUCE_YEARS = 5;
+const PEACE_TERMS = {
+    WHITE_PEACE:   { truceYears: 5,  relationFloor: -30 },
+    ISLAND_EXPEL:  { truceYears: 5,  relationFloor: -40 },
+    PARTIAL_PEACE: { truceYears: 10, relationFloor: -45 },
+    ANNEX_BORDER:  { truceYears: 10, relationFloor: -55 },
+    PUPPET:        { truceYears: 15, relationFloor: 100 },
+    DEFAULT:       { truceYears: 5,  relationFloor: -30 }
+};
+function peaceTermsFor(type) {
+    return PEACE_TERMS[type] || PEACE_TERMS.DEFAULT;
+}
+function applyPeaceRelations(n1, n2, type) {
+    const floor = peaceTermsFor(type).relationFloor;
+    if (floor >= 100) return; // 傀儡化は関係100固定の処理側で扱う
+    n1.relations[n2.id] = Math.max(n1.relations[n2.id] ?? 0, floor);
+    n2.relations[n1.id] = Math.max(n2.relations[n1.id] ?? 0, floor);
+}
 function getTruceUntil(n1, n2) {
     return Math.max(n1?.truces?.[n2?.id] ?? 0, n2?.truces?.[n1?.id] ?? 0);
 }
@@ -9057,6 +9123,52 @@ function getSharedEnemy(n1, n2) {
 // 対象選択は同ブロックを避けるため判定自体がほぼ走らず、逆に国境事件
 // 1回で壊れることもあった。毎年全同盟国を見て、共通の敵がいる間は
 // よほど悪化しない限り維持する。
+// 同盟ブロックの腐敗修正。滅亡国・傀儡化した国を毎年メンバーから除去し、
+// 盟主が滅亡・離脱していたら最大国力のメンバーへ継承する。
+// メンバーが1国以下になったブロックは解散する。
+function cleanupAlliances() {
+    for (let i = alliances.length - 1; i >= 0; i--) {
+        const alliance = alliances[i];
+        alliance.members = alliance.members.filter(memberId => {
+            const member = nations.find(n => n.id === memberId);
+            if (!member || member.isDead || member.isPuppet || member.allianceId !== alliance.id) {
+                if (member && member.allianceId === alliance.id) member.allianceId = -1;
+                return false;
+            }
+            return true;
+        });
+        if (alliance.members.length <= 1) {
+            alliance.members.forEach(memberId => {
+                const member = nations.find(n => n.id === memberId);
+                if (member) member.allianceId = -1;
+            });
+            alliances.splice(i, 1);
+            continue;
+        }
+        if (!alliance.members.includes(alliance.leaderId)) {
+            const successor = alliance.members
+                .map(id => nations.find(n => n.id === id))
+                .filter(Boolean)
+                .sort((a, b) => getNationPowerScore(b) - getNationPowerScore(a))[0];
+            if (successor) {
+                alliance.leaderId = successor.id;
+                alliance.addHistory(`盟主継承: ${successor.name}が盟主となりました。`);
+                log(`同盟「${alliance.name}」の盟主は${successor.name}へ継承されました。`, "log-info");
+            }
+        }
+        // allies リスト側の滅亡国も掃除する。
+        alliance.members.forEach(memberId => {
+            const member = nations.find(n => n.id === memberId);
+            if (member) {
+                member.allies = member.allies.filter(allyId => {
+                    const ally = nations.find(n => n.id === allyId);
+                    return ally && !ally.isDead;
+                });
+            }
+        });
+    }
+}
+
 function maintainAlliances(nation) {
     if (!nation || nation.isDead || nation.isPuppet) return;
     [...(nation.allies || [])].forEach(allyId => {
@@ -9194,6 +9306,70 @@ function tryFormAlliance(nation) {
     });
 
     if (best && Math.random() < bestChance) formAlliance(nation, best);
+}
+
+
+// 和平判定。外交対象の選択や早期return（防衛国家・経済大国・民主国同士）に
+// 依存せず、交戦ペア全件を毎年判定する。旧仕様では弱国→富裕国や
+// 民主国同士の戦争が片側から永久に講和判定されなかった。
+function evaluatePeacePair(n, target) {
+    if (!n || !target || n.isDead || target.isDead) return;
+    if (!n.atWarWith.includes(target.id)) return;
+    const isMegaNations = activeScenario === 'MEGA_NATIONS';
+        n.aiWarWeariness = Math.min(100, (n.aiWarWeariness || 0) + 1.5);
+        target.aiWarWeariness = Math.min(100, (target.aiWarWeariness || 0) + 1.5);
+        if (isDefensiveNation(n) && n.isolationWarTargets && n.isolationWarTargets[target.id] && !hasForeignTerritoryOnHomeIsland(n, target)) {
+            concludePeace(n, target, 'ISLAND_EXPEL');
+            delete n.isolationWarTargets[target.id];
+            if (target.isolationWarTargets) delete target.isolationWarTargets[n.id];
+            return;
+        }
+        let peaceChance = (activeScenario === 'MEGA_NATIONS') ? 0.03 : 0.005; // 基礎和平確率 (大規模国家モードでは講和しやすくする)
+        const warDuration = getWarDuration(n, target);
+        if (isMegaNations) {
+            // 大国同士の戦争は短期間で国家の存亡を決めず、長期化するほど厭戦から交渉へ向かう。
+            if (warDuration >= 6) peaceChance += 0.04;
+            if (warDuration >= 12) peaceChance += 0.08;
+            if (n.stability < 45 || target.stability < 45) peaceChance += 0.06;
+        }
+        if (n.relations[target.id] > -20) peaceChance += 0.02;
+        peaceChance += (n.aiWarWeariness + target.aiWarWeariness) / 1800;
+        if (n.stability < 50 || target.stability < 50) peaceChance += 0.03;
+    
+        // 地形による和平確率の上昇 (山や川が境界だと膠着しやすい)
+        const comp = getBoundaryComposition(n, target);
+        let roughTerrainRatio = 0;
+        if (comp.total > 0) {
+            roughTerrainRatio = (comp.mountain + comp.river) / comp.total;
+            if (roughTerrainRatio > 0.4) {
+                peaceChance += 0.05; // 境界の40%以上が険しい地形で和平しやすくなる
+            }
+        }
+
+        // 開戦直後の超早期講和を抑える: 戦争期間が短いうちは和平確率を
+        // 大きく割り引き、6年かけて本来の確率に戻す (完全にはゼロにしない)
+        const durationFactor = Math.max(0.05, Math.min(1, warDuration / 6));
+        peaceChance *= durationFactor;
+
+        if (Math.random() < peaceChance) {
+            // 終戦形式は、和平を提案した側ではなく戦争全体の国力差で決める。
+            // これにより弱体化した側の判定順で、圧勝側が白紙講和することを防ぐ。
+            const { ratio } = getPeacePowerRatio(n, target);
+
+            if (activeScenario === 'MEGA_NATIONS') {
+                // 大規模国家モードでは、お互い最後まで殲滅しあう絶滅戦争を少なくし、一部割譲や一部の傀儡化などで終戦しやすくする
+                const loser = getPeacePowerRatio(n, target).weaker;
+                const rMax = ratio;
+            
+                const type = rMax > 3.0
+                    ? (warDuration >= 24 && loser.stability < 20 && loser.cities.length >= 2
+                        ? 'PUPPET' : (Math.random() < 0.55 ? 'ANNEX_BORDER' : 'PARTIAL_PEACE'))
+                    : choosePeaceTypeByPower(n, target, warDuration, roughTerrainRatio);
+                concludePeace(n, target, type);
+            } else {
+                concludePeace(n, target, choosePeaceTypeByPower(n, target, warDuration, roughTerrainRatio));
+            }
+        }
 }
 
 function chooseNationAITarget(nation) {
@@ -9689,12 +9865,9 @@ function concludePeace(n1, n2, type) {
     if (n2.warStartedAt) delete n2.warStartedAt[n1.id];
     if (n1.warContribution) delete n1.warContribution[n2.id];
     if (n2.warContribution) delete n2.warContribution[n1.id];
-    recordTruce(n1, n2);
-    if (type === 'WHITE_PEACE') {
-        // 白紙講和では関係を少なくとも-30まで戻し、即時再宣戦を防ぐ。
-        n1.relations[n2.id] = Math.max(n1.relations[n2.id] ?? 0, -30);
-        n2.relations[n1.id] = Math.max(n2.relations[n1.id] ?? 0, -30);
-    }
+    recordTruce(n1, n2, peaceTermsFor(type).truceYears);
+    // 全ての講和で関係値を型ごとの下限まで戻し、停戦明けの即時再宣戦を防ぐ。
+    applyPeaceRelations(n1, n2, type);
     // 終戦後は厭戦感情を徐々に解消する。別の戦争が残っている場合は一部だけ回復。
     n1.aiWarWeariness = Math.max(0, (n1.aiWarWeariness || 0) - 25);
     n2.aiWarWeariness = Math.max(0, (n2.aiWarWeariness || 0) - 25);
@@ -10154,11 +10327,8 @@ function resolvePeaceConference(initialWinner, defeated, type) {
     defeatedSide.forEach(target => {
         if (!target.isDead) resolveSinglePeaceConference(initialWinner, target, type);
         coalition.forEach(n => {
-            recordTruce(n, target);
-            if (type === 'WHITE_PEACE') {
-                n.relations[target.id] = Math.max(n.relations[target.id] ?? 0, -30);
-                target.relations[n.id] = Math.max(target.relations[n.id] ?? 0, -30);
-            }
+            recordTruce(n, target, peaceTermsFor(type).truceYears);
+            applyPeaceRelations(n, target, type);
         });
     });
     participants.forEach(n => {
@@ -10187,8 +10357,9 @@ function resolveSinglePeaceConference(initialWinner, defeated, type) {
         0.7 + 1.3 * (contributionScores.get(n.id) / maxContribution)
     ]));
 
-    // 白紙講和・限定講和は、領土処理をせず会議による一括停戦だけを行う。
-    if (type !== 'PUPPET') {
+    // 白紙講和は領土処理をせず会議による一括停戦だけを行う。
+    // PARTIAL_PEACE / ANNEX_BORDER は下の分配処理で国境地帯だけを割譲する。
+    if (type !== 'PUPPET' && type !== 'PARTIAL_PEACE' && type !== 'ANNEX_BORDER') {
         coalition.forEach(n => {
             n.atWarWith = n.atWarWith.filter(id => id !== defeated.id);
             if (n.warStartedAt) delete n.warStartedAt[defeated.id];
@@ -10206,12 +10377,17 @@ function resolveSinglePeaceConference(initialWinner, defeated, type) {
     const originalTiles = [...defeated.tiles];
     if (originalTiles.length < 2) return false;
 
-    // PUPPET は首都とその周辺を残す。小国・首都を失っている国は消滅させる。
+    // PUPPET は首都とその周辺（35%）を残す。PARTIAL/ANNEX は割譲分だけを
+    // 分配し、残り（85%/70%）は敗戦国に残る。小国・首都を失っている
+    // PUPPET対象は消滅させる。
     let rumpTiles = new Set();
-    const canKeepRump = type === 'PUPPET' && defeated.cities.length >= 2 && originalTiles.length >= 80;
+    const keepRatio = type === 'PUPPET' ? 0.35 : (type === 'ANNEX_BORDER' ? 0.70 : 0.85);
+    const canKeepRump = type === 'PUPPET'
+        ? (defeated.cities.length >= 2 && originalTiles.length >= 80)
+        : originalTiles.length >= 10;
     if (canKeepRump) {
         const capital = defeated.cities[0]?.tileIdx ?? originalTiles[0];
-        const keepCount = Math.max(1, Math.floor(originalTiles.length * 0.35));
+        const keepCount = Math.max(1, Math.floor(originalTiles.length * keepRatio));
         const queue = [capital];
         rumpTiles.add(capital);
         for (let head = 0; head < queue.length && rumpTiles.size < keepCount; head++) {
@@ -10330,17 +10506,20 @@ function resolveSinglePeaceConference(initialWinner, defeated, type) {
         const currentScore = contributionScores.get(n.id) * Math.max(1, n.getMilitaryPower());
         return currentScore > bestScore ? n : best;
     }, initialWinner);
-    if (canKeepRump) {
+    if (type === 'PUPPET' && canKeepRump) {
         defeated.isPuppet = true;
         defeated.masterId = master.id;
         defeated.puppetSince = year;
         defeated.stability = 50;
         master.relations[defeated.id] = 100;
         defeated.relations[master.id] = 100;
-    } else {
+    } else if (type === 'PUPPET') {
         defeated.isDead = true;
         defeated.pop = 0;
         defeated.cities = [];
+    } else {
+        // 割譲講和: 独立は保ち、安定度だけ削れる。
+        defeated.stability = clamp(defeated.stability - (type === 'ANNEX_BORDER' ? 12 : 6), 0, 100);
     }
 
     coalition.forEach(n => {
@@ -10357,10 +10536,14 @@ function resolveSinglePeaceConference(initialWinner, defeated, type) {
     const contributionSummary = coalition
         .map(n => `${n.name} ${((contributionScores.get(n.id) / totalContribution) * 100).toFixed(0)}%`)
         .join('、');
-    const result = canKeepRump ? `分割傀儡化（${coalition.length}カ国）` : `分割併合・国家消滅（${coalition.length}カ国）`;
+    const result = type === 'PUPPET'
+        ? (canKeepRump ? `分割傀儡化（${coalition.length}カ国）` : `分割併合・国家消滅（${coalition.length}カ国）`)
+        : `${type === 'ANNEX_BORDER' ? '国境割譲' : '限定割譲'}（${coalition.length}カ国で分配）`;
     log(`講和会議: ${coalition.map(n => n.name).join('、')}が${defeated.name}の戦後処理を合同決定。${result}。戦争貢献度: ${contributionSummary}。`, 'log-war');
     coalition.forEach(n => n.addHistory(`合同講和会議: ${defeated.name}の戦後処理に参加`));
-    defeated.addHistory(canKeepRump ? '合同講和会議: 分割され傀儡国となる' : '合同講和会議: 国家消滅・分割併合');
+    defeated.addHistory(type === 'PUPPET'
+        ? (canKeepRump ? '合同講和会議: 分割され傀儡国となる' : '合同講和会議: 国家消滅・分割併合')
+        : '合同講和会議: 領土の一部を割譲');
     coalition.forEach(n => {
         if (n.warContribution) delete n.warContribution[defeated.id];
     });
@@ -11187,7 +11370,9 @@ function updateNationPanel() {
 
     document.getElementById('n-name').innerText = n.name + (n.isDead ? " (滅亡)" : "");
     document.getElementById('n-name').style.color = safeColor(n.color, '#ccc');
-    document.getElementById('n-leader').innerText = n.leader + (n.leaderParanoia ? '（パラノイア）' : '');
+    document.getElementById('n-leader').innerText = n.leader
+        + (n.leaderParanoia ? '（パラノイア）' : '')
+        + (leaderTraitOf(n) ? `（${leaderTraitOf(n).label}）` : '');
     syncInterventionButtons(n);
     
     document.getElementById('n-eco').innerText = n.ecoIdeology || '-';
@@ -11603,6 +11788,8 @@ function sanitizeLoadedNation(n, mapLength) {
     n.ecoIdeology = toSafeString(n.ecoIdeology, '-', 100);
     n.parentName = typeof n.parentName === 'string' ? n.parentName.slice(0, 200) : '';
     n.aiDoctrine = toSafeString(n.aiDoctrine, 'BALANCED', 50);
+    n.leaderTrait = LEADER_TRAITS[n.leaderTrait] ? n.leaderTrait : null;
+    n.leaderParanoia = n.leaderParanoia === true;
     // 政治状態（旧セーブに無ければ政体から補完。未知の詳細政体は
     // 大枠の代表政体へ写像し、革命政府・臨時政府はそのまま残す）
     if (!REGIME_PROFILES[n.sysDetailed]) {
