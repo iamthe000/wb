@@ -661,7 +661,41 @@ let animationFrame;
 let selectedNationId = -1;
 let continentMap = [];
 let mapDirty = true;
-let renderRevision = 0; // 一時停止中の描画スキップ判定用。表示に影響する変更で増やす
+let renderRevision = 0; // 描画スキップ判定用。表示に影響する変更で増やす
+// 陸地タイル数のキャッシュ。地形は編集・生成・ロードでしか変わらないので、
+// 毎年・判定のたびに全タイルを数え直さない（mapDirtyで無効化）。
+let landTileCountCache = -1;
+let landTileCountGrid = null;
+function getLandTileCount() {
+    if (landTileCountCache < 0 || mapDirty || landTileCountGrid !== grid) {
+        let count = 0;
+        for (let i = 0; i < grid.length; i++) if (grid[i] !== 0) count++;
+        landTileCountCache = count;
+        landTileCountGrid = grid;
+    }
+    return landTileCountCache;
+}
+// 重心計算（最大連結成分のBFS）用の再利用スタンプ配列。
+// 国家・同盟ごとにSetを確保する代わりに、世代番号で所属・訪問済みを表す。
+let centroidMemberStamp = new Int32Array(0);
+let centroidVisitedStamp = new Int32Array(0);
+let centroidStampCounter = 0;
+function nextCentroidStamp() {
+    const size = width * height;
+    if (centroidMemberStamp.length !== size) {
+        centroidMemberStamp = new Int32Array(size);
+        centroidVisitedStamp = new Int32Array(size);
+        centroidStampCounter = 0;
+    }
+    if (++centroidStampCounter >= 2147483647) {
+        centroidMemberStamp.fill(0);
+        centroidVisitedStamp.fill(0);
+        centroidStampCounter = 1;
+    }
+    return centroidStampCounter;
+}
+// 年次処理で集計した総人口。DOMへの反映はフレーム側で1回だけ行う。
+let lastTotalPop = 0;
 let hegemonId = -1;
 let hegemonStatus = "";
 let highTensionDuration = 0;
@@ -3026,9 +3060,46 @@ function handleDraw(e) {
     }
 }
 
+// 軍事密度の拡散係数（半径3、従来式 max(0, 1 - dist/4)）の事前計算表。
+const MILITARY_DIFFUSION = [];
+for (let dy = -3; dy <= 3; dy++) {
+    for (let dx = -3; dx <= 3; dx++) {
+        const falloff = Math.max(0, 1 - Math.sqrt(dx * dx + dy * dy) / 4);
+        if (falloff > 0) MILITARY_DIFFUSION.push([dx, dy, falloff]);
+    }
+}
+let militaryTargetGrid = null;
+let militaryPositiveBuffer = null;
+// buf[0..count) の k 番目（0始まり）に小さい値を返す。全体ソートの代わり。
+function kthSmallestValue(buf, count, k) {
+    let lo = 0, hi = count - 1;
+    while (lo < hi) {
+        const pivot = buf[(lo + hi) >> 1];
+        let i = lo, j = hi;
+        while (i <= j) {
+            while (buf[i] < pivot) i++;
+            while (buf[j] > pivot) j--;
+            if (i <= j) {
+                const tmp = buf[i]; buf[i] = buf[j]; buf[j] = tmp;
+                i++; j--;
+            }
+        }
+        if (k <= j) hi = j;
+        else if (k >= i) lo = i;
+        else break;
+    }
+    return buf[k];
+}
+
 function updateMilitaryGrid() {
-    // ターゲット密度マップの作成
-    let targetGrid = new Array(width * height).fill(0);
+    // ターゲット密度マップの作成（バッファは毎年確保せず使い回す）
+    const gridSize = width * height;
+    if (!militaryTargetGrid || militaryTargetGrid.length !== gridSize) {
+        militaryTargetGrid = new Float64Array(gridSize);
+        militaryPositiveBuffer = new Float64Array(gridSize);
+    }
+    const targetGrid = militaryTargetGrid;
+    targetGrid.fill(0);
 
     nations.forEach(n => {
         if (n.isDead) return;
@@ -3037,34 +3108,32 @@ function updateMilitaryGrid() {
         let totalMilPoints = n.getMilitaryPower() / 1000; // スケール調整
         if (totalMilPoints <= 0) return;
 
-        // 重点地区の特定
-        let hotSpots = [];
+        // 重点地区の特定（オブジェクト配列ではなく平行配列で持つ）
+        const hotIdx = [];
+        const hotWeight = [];
+        const warSet = n.atWarWith.length > 0 ? new Set(n.atWarWith) : null;
 
         // 1. 最前線 (交戦中の国と接しているタイル)
-        if (n.atWarWith.length > 0) {
+        if (warSet) {
             n.tiles.forEach(tIdx => {
                 const cx = tIdx % width;
                 const cy = Math.floor(tIdx / width);
                 let isFrontline = false;
-                [[0, 1], [0, -1], [1, 0], [-1, 0]].forEach(([dx, dy]) => {
-                    const nx = cx + dx;
-                    const ny = cy + dy;
-                    if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
-                        const neighborOwner = ownerGrid[ny * width + nx];
-                        if (n.atWarWith.includes(neighborOwner)) {
-                            isFrontline = true;
-                        }
-                    }
-                });
+                if (cy + 1 < height && warSet.has(ownerGrid[tIdx + width])) isFrontline = true;
+                else if (cy > 0 && warSet.has(ownerGrid[tIdx - width])) isFrontline = true;
+                else if (cx + 1 < width && warSet.has(ownerGrid[tIdx + 1])) isFrontline = true;
+                else if (cx > 0 && warSet.has(ownerGrid[tIdx - 1])) isFrontline = true;
                 if (isFrontline) {
-                    hotSpots.push({ idx: tIdx, weight: 10 });
+                    hotIdx.push(tIdx);
+                    hotWeight.push(10);
                 }
             });
         }
 
         // 2. 都市 (防衛拠点)
         n.cities.forEach((city, idx) => {
-            hotSpots.push({ idx: city.tileIdx, weight: idx === 0 ? 15 : 5 });
+            hotIdx.push(city.tileIdx);
+            hotWeight.push(idx === 0 ? 15 : 5);
         });
 
         // 孤立主義国は海外領土より本土所在島の防衛を優先する。
@@ -3073,67 +3142,78 @@ function updateMilitaryGrid() {
             if (homeIsland.size > 0) {
                 const capitalTile = n.cities.length > 0 ? n.cities[0].tileIdx : -1;
                 if (capitalTile >= 0 && homeIsland.has(capitalTile)) {
-                    hotSpots.push({ idx: capitalTile, weight: 45 });
+                    hotIdx.push(capitalTile);
+                    hotWeight.push(45);
                 }
                 homeIsland.forEach(tIdx => {
                     const cx = tIdx % width;
                     const cy = Math.floor(tIdx / width);
-                    const enemyAtBorder = [[0, 1], [0, -1], [1, 0], [-1, 0]].some(([dx, dy]) => {
-                        const nx = cx + dx, ny = cy + dy;
-                        if (nx < 0 || nx >= width || ny < 0 || ny >= height) return false;
-                        const owner = ownerGrid[ny * width + nx];
-                        return owner !== n.id && n.atWarWith.includes(owner);
-                    });
-                    if (enemyAtBorder) hotSpots.push({ idx: tIdx, weight: 35 });
+                    let enemyAtBorder = false;
+                    if (warSet) {
+                        if (cy + 1 < height) { const o = ownerGrid[tIdx + width]; if (o !== n.id && warSet.has(o)) enemyAtBorder = true; }
+                        if (!enemyAtBorder && cy > 0) { const o = ownerGrid[tIdx - width]; if (o !== n.id && warSet.has(o)) enemyAtBorder = true; }
+                        if (!enemyAtBorder && cx + 1 < width) { const o = ownerGrid[tIdx + 1]; if (o !== n.id && warSet.has(o)) enemyAtBorder = true; }
+                        if (!enemyAtBorder && cx > 0) { const o = ownerGrid[tIdx - 1]; if (o !== n.id && warSet.has(o)) enemyAtBorder = true; }
+                    }
+                    if (enemyAtBorder) {
+                        hotIdx.push(tIdx);
+                        hotWeight.push(35);
+                    }
                 });
             }
         }
 
         // 重点地区がない場合は首都またはランダムな領土を拠点にする
-        if (hotSpots.length === 0) {
+        if (hotIdx.length === 0) {
             if (n.cities.length > 0) {
-                hotSpots.push({ idx: n.cities[0].tileIdx, weight: 1 });
+                hotIdx.push(n.cities[0].tileIdx);
+                hotWeight.push(1);
             } else if (n.tiles.length > 0) {
-                hotSpots.push({ idx: n.tiles[Math.floor(Math.random() * n.tiles.length)], weight: 1 });
+                hotIdx.push(n.tiles[Math.floor(Math.random() * n.tiles.length)]);
+                hotWeight.push(1);
             }
         }
 
         // ポイントの配分
-        let totalWeight = hotSpots.reduce((sum, s) => sum + s.weight, 0);
-        hotSpots.forEach(s => {
-            const points = (s.weight / totalWeight) * totalMilPoints;
+        let totalWeight = 0;
+        for (const w of hotWeight) totalWeight += w;
+        for (let h = 0; h < hotIdx.length; h++) {
+            const points = (hotWeight[h] / totalWeight) * totalMilPoints;
             // 周囲に拡散
-            const cx = s.idx % width;
-            const cy = Math.floor(s.idx / width);
-            const range = 3;
-            for (let dy = -range; dy <= range; dy++) {
-                for (let dx = -range; dx <= range; dx++) {
-                    const nx = cx + dx;
-                    const ny = cy + dy;
-                    if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
-                        const dist = Math.sqrt(dx * dx + dy * dy);
-                        const falloff = Math.max(0, 1 - dist / (range + 1));
-                        targetGrid[ny * width + nx] += points * falloff;
-                    }
+            const cx = hotIdx[h] % width;
+            const cy = Math.floor(hotIdx[h] / width);
+            for (const [dx, dy, falloff] of MILITARY_DIFFUSION) {
+                const nx = cx + dx;
+                const ny = cy + dy;
+                if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
+                    targetGrid[ny * width + nx] += points * falloff;
                 }
             }
-        });
+        }
     });
 
     // 絶対値ではなく、現在の世界内での相対分布に正規化する。
     // 後半に軍事力がインフレしても、上位約10%だけが最も濃く表示される。
-    const positiveValues = targetGrid.filter(value => value > 0).sort((a, b) => a - b);
-    if (positiveValues.length > 0) {
+    // 基準値は従来のソート済み配列の同じ位置の値（クイックセレクトで取得）。
+    let positiveCount = 0;
+    for (let i = 0; i < gridSize; i++) {
+        if (targetGrid[i] > 0) militaryPositiveBuffer[positiveCount++] = targetGrid[i];
+    }
+    if (positiveCount > 0) {
         const referenceIndex = Math.min(
-            positiveValues.length - 1,
-            Math.max(0, Math.floor(positiveValues.length * 0.9))
+            positiveCount - 1,
+            Math.max(0, Math.floor(positiveCount * 0.9))
         );
-        const relativeReference = Math.max(positiveValues[referenceIndex], 0.0001);
-        targetGrid = targetGrid.map(value => Math.min(1, value / relativeReference));
+        const relativeReference = Math.max(
+            kthSmallestValue(militaryPositiveBuffer, positiveCount, referenceIndex), 0.0001);
+        for (let i = 0; i < gridSize; i++) {
+            targetGrid[i] = Math.min(1, targetGrid[i] / relativeReference);
+        }
     }
 
     // 現在のグリッドをターゲットへ近づける (スムーズな移動)
-    for (let i = 0; i < militaryGrid.length; i++) {
+    const smoothLength = Math.min(militaryGrid.length, gridSize);
+    for (let i = 0; i < smoothLength; i++) {
         const current = militaryGrid[i];
         const target = targetGrid[i];
         // 変化速度
@@ -3519,15 +3599,26 @@ class Alliance {
     }
 
     updateCentroid() {
-        let allTiles = [];
-        this.members.forEach(mId => {
-            const n = nations.find(nat => nat.id === mId);
+        // メンバー国のタイルをスタンプで印付けし、最大連結成分を求める。
+        // 走査順（メンバー順→タイル順）と近傍の順序は従来通りで、
+        // 同点の成分の選び方も変わらない。Set・配列連結の確保を避ける。
+        const nationsById = {};
+        nations.forEach(n => { nationsById[n.id] = n; });
+        const stamp = nextCentroidStamp();
+        let totalTiles = 0;
+        for (const mId of this.members) {
+            const n = nationsById[mId];
             if (n && !n.isDead) {
-                allTiles = allTiles.concat(n.tiles);
+                for (const t of n.tiles) {
+                    if (t >= 0 && t < centroidMemberStamp.length) {
+                        centroidMemberStamp[t] = stamp;
+                    }
+                    totalTiles++;
+                }
             }
-        });
+        }
 
-        if (allTiles.length === 0) {
+        if (totalTiles === 0) {
             this.visualCentroid = {x: 0, y: 0};
             this.visualAngle = 0;
             this.largestComponentSize = 0;
@@ -3535,32 +3626,60 @@ class Alliance {
             return;
         }
 
-        // Find largest component among ALL tiles of the alliance
-        const tileSet = new Set(allTiles);
-        const visited = new Set();
         let largestComponent = [];
-
-        for (const startIdx of allTiles) {
-            if (visited.has(startIdx)) continue;
-            const component = [];
-            const stack = [startIdx];
-            visited.add(startIdx);
-            while (stack.length > 0) {
-                const currIdx = stack.pop();
-                component.push(currIdx);
-                const cx = currIdx % width, cy = Math.floor(currIdx / width);
-                [[0, 1], [0, -1], [1, 0], [-1, 0]].forEach(([dx, dy]) => {
-                    const nx = cx + dx, ny = cy + dy;
-                    if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
-                        const nIdx = ny * width + nx;
-                        if (tileSet.has(nIdx) && !visited.has(nIdx)) {
-                            visited.add(nIdx);
+        const stack = [];
+        const component = [];
+        for (const mId of this.members) {
+            const n = nationsById[mId];
+            if (!n || n.isDead) continue;
+            for (const startIdx of n.tiles) {
+                if (startIdx < 0 || startIdx >= centroidVisitedStamp.length) continue;
+                if (centroidVisitedStamp[startIdx] === stamp) continue;
+                component.length = 0;
+                stack.length = 0;
+                stack.push(startIdx);
+                centroidVisitedStamp[startIdx] = stamp;
+                while (stack.length > 0) {
+                    const currIdx = stack.pop();
+                    component.push(currIdx);
+                    const cx = currIdx % width, cy = Math.floor(currIdx / width);
+                    if (cy + 1 < height) {
+                        const nIdx = currIdx + width;
+                        if (centroidMemberStamp[nIdx] === stamp
+                                && centroidVisitedStamp[nIdx] !== stamp) {
+                            centroidVisitedStamp[nIdx] = stamp;
                             stack.push(nIdx);
                         }
                     }
-                });
+                    if (cy > 0) {
+                        const nIdx = currIdx - width;
+                        if (centroidMemberStamp[nIdx] === stamp
+                                && centroidVisitedStamp[nIdx] !== stamp) {
+                            centroidVisitedStamp[nIdx] = stamp;
+                            stack.push(nIdx);
+                        }
+                    }
+                    if (cx + 1 < width) {
+                        const nIdx = currIdx + 1;
+                        if (centroidMemberStamp[nIdx] === stamp
+                                && centroidVisitedStamp[nIdx] !== stamp) {
+                            centroidVisitedStamp[nIdx] = stamp;
+                            stack.push(nIdx);
+                        }
+                    }
+                    if (cx > 0) {
+                        const nIdx = currIdx - 1;
+                        if (centroidMemberStamp[nIdx] === stamp
+                                && centroidVisitedStamp[nIdx] !== stamp) {
+                            centroidVisitedStamp[nIdx] = stamp;
+                            stack.push(nIdx);
+                        }
+                    }
+                }
+                if (component.length > largestComponent.length) {
+                    largestComponent = component.slice();
+                }
             }
-            if (component.length > largestComponent.length) largestComponent = component;
         }
 
         this.largestComponentSize = largestComponent.length;
@@ -3991,49 +4110,71 @@ class Nation {
         }
 
         // Standard centroid (average of all tiles)
+        // 最大連結成分のBFSと合わせて、Set確保なしのスタンプ方式にする。
+        // 走査順と近傍の順序は従来通り。
+        const stamp = nextCentroidStamp();
         let sumX = 0, sumY = 0;
         for (let i = 0; i < this.tiles.length; i++) {
             const tileIdx = this.tiles[i];
             sumX += tileIdx % width;
             sumY += Math.floor(tileIdx / width);
+            if (tileIdx >= 0 && tileIdx < centroidMemberStamp.length) {
+                centroidMemberStamp[tileIdx] = stamp;
+            }
         }
         this.centroid.x = sumX / this.tiles.length;
         this.centroid.y = sumY / this.tiles.length;
 
-        // Find connected components to find the largest landmass
-        const tileSet = new Set(this.tiles);
-        const visited = new Set();
         let largestComponent = [];
-
+        const stack = [];
+        const component = [];
         for (const startIdx of this.tiles) {
-            if (visited.has(startIdx)) continue;
-
-            const component = [];
-            const stack = [startIdx];
-            visited.add(startIdx);
-
+            if (startIdx < 0 || startIdx >= centroidVisitedStamp.length) continue;
+            if (centroidVisitedStamp[startIdx] === stamp) continue;
+            component.length = 0;
+            stack.length = 0;
+            stack.push(startIdx);
+            centroidVisitedStamp[startIdx] = stamp;
             while (stack.length > 0) {
                 const currIdx = stack.pop();
                 component.push(currIdx);
-
                 const cx = currIdx % width;
                 const cy = Math.floor(currIdx / width);
-
-                [[0, 1], [0, -1], [1, 0], [-1, 0]].forEach(([dx, dy]) => {
-                    const nx = cx + dx;
-                    const ny = cy + dy;
-                    if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
-                        const nIdx = ny * width + nx;
-                        if (tileSet.has(nIdx) && !visited.has(nIdx)) {
-                            visited.add(nIdx);
-                            stack.push(nIdx);
-                        }
+                if (cy + 1 < height) {
+                    const nIdx = currIdx + width;
+                    if (centroidMemberStamp[nIdx] === stamp
+                            && centroidVisitedStamp[nIdx] !== stamp) {
+                        centroidVisitedStamp[nIdx] = stamp;
+                        stack.push(nIdx);
                     }
-                });
+                }
+                if (cy > 0) {
+                    const nIdx = currIdx - width;
+                    if (centroidMemberStamp[nIdx] === stamp
+                            && centroidVisitedStamp[nIdx] !== stamp) {
+                        centroidVisitedStamp[nIdx] = stamp;
+                        stack.push(nIdx);
+                    }
+                }
+                if (cx + 1 < width) {
+                    const nIdx = currIdx + 1;
+                    if (centroidMemberStamp[nIdx] === stamp
+                            && centroidVisitedStamp[nIdx] !== stamp) {
+                        centroidVisitedStamp[nIdx] = stamp;
+                        stack.push(nIdx);
+                    }
+                }
+                if (cx > 0) {
+                    const nIdx = currIdx - 1;
+                    if (centroidMemberStamp[nIdx] === stamp
+                            && centroidVisitedStamp[nIdx] !== stamp) {
+                        centroidVisitedStamp[nIdx] = stamp;
+                        stack.push(nIdx);
+                    }
+                }
             }
-
             if (component.length > largestComponent.length) {
-                largestComponent = component;
+                largestComponent = component.slice();
             }
         }
 
@@ -4060,9 +4201,9 @@ class Nation {
                 varY += dy * dy;
                 covXY += dx * dy;
             }
-            
+
             let angle = 0.5 * Math.atan2(2 * covXY, varX - varY);
-            
+
             // Clamp to +/- 70 degrees (approximately 1.22 radians)
             const maxRad = 70 * Math.PI / 180;
             this.visualAngle = Math.max(-maxRad, Math.min(maxRad, angle));
@@ -4097,7 +4238,7 @@ class Nation {
 
     isIslandNation() {
         if (this.tiles.length < 3) return false;
-        const landCount = grid.reduce((count, terrain) => count + (terrain !== 0 ? 1 : 0), 0);
+        const landCount = getLandTileCount();
         if (this.tiles.length > Math.max(80, landCount * 0.22)) return false;
         const tileSet = new Set(this.tiles);
         let waterEdges = 0, foreignEdges = 0, boundaryEdges = 0;
@@ -4759,6 +4900,24 @@ function reportLoopError(err) {
     }
 }
 
+// HUD要素は毎フレーム getElementById せず一度だけ引いて使い回す。
+let hudElementsCache = null;
+function hudElements() {
+    if (!hudElementsCache) {
+        hudElementsCache = {
+            infoYear: document.getElementById('info-year'),
+            infoTension: document.getElementById('info-tension'),
+            infoPop: document.getElementById('info-pop'),
+            topYear: document.getElementById('top-ui-year'),
+            topTension: document.getElementById('top-ui-tension'),
+            infoHegemon: document.getElementById('info-hegemon'),
+            infoConcert: document.getElementById('info-concert'),
+            rankingModal: document.getElementById('ranking-modal')
+        };
+    }
+    return hudElementsCache;
+}
+
 function updateGame() {
     try {
     if (!isDrawing && !isPaused) {
@@ -4779,19 +4938,22 @@ function updateGame() {
             advancedYears++;
         }
         if (advancedYears > 0) {
-            document.getElementById('info-year').innerText = year;
-            document.getElementById('info-tension').innerText = worldTension.toFixed(1) + "%";
-            document.getElementById('info-tension').style.color = `rgb(${worldTension*2.55}, ${255 - worldTension*2.55}, 0)`;
-            
+            const els = hudElements();
+            els.infoYear.innerText = year;
+            els.infoTension.innerText = worldTension.toFixed(1) + "%";
+            els.infoTension.style.color = `rgb(${worldTension*2.55}, ${255 - worldTension*2.55}, 0)`;
+            const popText = String(formatNum(lastTotalPop));
+            if (els.infoPop.innerText !== popText) els.infoPop.innerText = popText;
+
             // Top Bar Updates
-            document.getElementById('top-ui-year').innerText = year;
+            els.topYear.innerText = year;
             const tVal = worldTension.toFixed(1);
-            const tEl = document.getElementById('top-ui-tension');
+            const tEl = els.topTension;
             tEl.innerText = tVal + "%";
             tEl.style.color = worldTension > 50 ? "#ff6b6b" : "#4db8ff";
 
             // Hegemon Update
-            const hEl = document.getElementById('info-hegemon');
+            const hEl = els.infoHegemon;
             if (hegemonId !== -1) {
                 const h = nations.find(n => n.id === hegemonId);
                 if (h) {
@@ -4807,7 +4969,7 @@ function updateGame() {
             }
 
             // Concert of Powers Update
-            const cEl = document.getElementById('info-concert');
+            const cEl = els.infoConcert;
             if (cEl) {
                 if (concertDuration > 0) {
                     cEl.innerText = `発足中 (残り ${concertDuration}年)`;
@@ -4819,7 +4981,7 @@ function updateGame() {
             }
 
             // Real-time Ranking Update
-            if (document.getElementById('ranking-modal').style.display === 'block') {
+            if (els.rankingModal.style.display === 'block') {
                 renderRankingContent();
             }
         }
@@ -4846,22 +5008,43 @@ function loop() {
             return;
         }
 
-        if (isPaused) {
-            // 一時停止中は状態が変わらない限り全タイル描画と国家パネルの
-            // DOM再構築を繰り返さない。ズーム/パン/地図モード/選択/地形編集
-            // (renderRevision) 等、表示に影響する要素が変われば再描画する。
-            // なお戦術矢印のアニメーションは一時停止中は静止する。
-            const selected = selectedNationId !== -1
-                ? nations.find(n => n.id === selectedNationId) : null;
+        // 状態が変わらないフレームは全タイル描画を繰り返さない。
+        // 実行中でも、年が進むのは最大で毎フレームではなく速度次第なので、
+        // 変化のないフレーム（低速時が大半）を丸ごと省く。ズーム/パン/
+        // 地図モード/選択/地形編集(renderRevision)/年/国家・同盟の表示状態
+        // のどれかが変われば再描画する。戦術表示のアニメーション
+        // （増援ラインの破線）が動く条件のときだけ毎フレーム描く。
+        const selected = selectedNationId !== -1
+            ? nations.find(n => n.id === selectedNationId) : null;
+        const animatedTactical = !isPaused && !isDrawing
+            && renderMode !== 'lightweight' && zoomLevel > 1.2
+            && selected && !selected.isDead && selected.atWarWith.length > 0;
+        if (!animatedTactical && !isDrawing) {
+            // 年次処理の外で起きる変化（神の介入・改称・色変更等）も
+            // 拾えるよう、国家・同盟の表示に関わる状態を署名に含める。
+            let stateHash = '';
+            for (const n of nations) {
+                stateHash += n.id + ':' + n.color + ':' + n.name + ':'
+                    + n.allianceId + ':' + (n.isPuppet ? n.masterId : -1) + ':'
+                    + (n.isDead ? 1 : 0) + ':' + n.cities.length + ':'
+                    + n.atWarWith.join(',') + ':' + n.allies.join(',') + ';';
+            }
+            for (const a of alliances) {
+                stateHash += a.id + ':' + a.color + ':' + a.name + ':'
+                    + a.members.length + ';';
+            }
             const signature = [
                 renderRevision, width, height, canvas.width, canvas.height,
+                canvas.clientWidth, canvas.clientHeight,
                 window.devicePixelRatio || 1, mapMode, renderMode, activeScenario,
                 zoomLevel, panX, panY, mapRotationDeg, isLabelCameraFollowEnabled,
-                isDrawing, isTerrainEditMode,
-                selectedNationId, selected ? selected.name : '',
-                selected ? selected.color : '',
-                selected ? selected.atWarWith.join(',') : '',
-                nations.length, alliances.length, year
+                isTerrainEditMode, isPaused,
+                selectedNationId,
+                selected ? [selected.stability, selected.gdp, selected.pop,
+                    selected.soldiers, selected.tanks, selected.ships,
+                    selected.tech, selected.leader, selected.sysDetailed,
+                    selected.regimeSupport, selected.legitimacy].join(':') : '',
+                year, stateHash
             ].join('|');
             if (signature === lastPausedRenderSignature) return;
             lastPausedRenderSignature = signature;
@@ -7604,8 +7787,7 @@ function simulateTick() {
     }
 
     let totalPop = 0;
-    let totalLandTiles = 0;
-    for(let i=0; i<grid.length; i++) if(grid[i] !== 0) totalLandTiles++;
+    const totalLandTiles = getLandTileCount();
 
     // 緊張感の自然減衰
     worldTension = Math.max(0, worldTension - 0.2);
@@ -7762,6 +7944,10 @@ function simulateTick() {
     alliances.forEach(a => a.updateCentroid());
 
     // 1. 内政フェーズ
+    // 世界最高技術は国家ごとに数え直さず、年次処理を通して追跡する
+    // （処理中に技術が上がった国も従来通り即座に反映される）。
+    let worldMaxTech = 0;
+    nations.forEach(n => { if (!n.isDead && (n.tech || 0) > worldMaxTech) worldMaxTech = n.tech; });
     nations.forEach(n => {
         if (n.isDead) return;
         
@@ -7899,13 +8085,14 @@ function simulateTick() {
         // 技術発展: 研究予算で研究ポイントを蓄積し、閾値で技術が上がる。
         // 先行国がいる技術は拡散でキャッチアップが速く、年代ゲートも緩む。
         if (n.tech < 4) {
-            const maxTech = Math.max(0, ...nations.filter(o => !o.isDead).map(o => o.tech || 0));
+            const maxTech = worldMaxTech;
             const lag = Math.max(0, maxTech - n.tech);
             let gain = budget.research * (4.4 + Math.min(6, n.gdp / 1250))
                 * (0.7 + n.industry / 90);
             gain *= 1 + lag * 0.85; // 拡散によるキャッチアップ
             // 同盟国・隣接国に先行技術があればさらに速い。
-            const hasAdvancedPartner = nations.some(o =>
+            // lag=0（自国が世界最高）なら先行パートナーは存在しない。
+            const hasAdvancedPartner = lag > 0 && nations.some(o =>
                 !o.isDead && o.id !== n.id && (o.tech || 0) > n.tech
                 && (n.allies.includes(o.id) || isNeighbor(n, o)));
             if (hasAdvancedPartner) gain *= 1.5;
@@ -7920,6 +8107,7 @@ function simulateTick() {
                 && n.gdp > 1400 * nextTech) {
                 n.researchPoints -= threshold;
                 n.tech++;
+                if (n.tech > worldMaxTech) worldMaxTech = n.tech;
                 log(`${n.name}の技術レベルが「${TECH_LEVELS[n.tech]}」に向上しました！`, "log-info");
                 n.addHistory(`技術向上: ${TECH_LEVELS[n.tech]}`);
             }
@@ -7946,7 +8134,7 @@ function simulateTick() {
 
         totalPop += n.pop;
     });
-    document.getElementById('info-pop').innerText = formatNum(totalPop);
+    lastTotalPop = totalPop;
 
     // 2. 外交フェーズ / 国内政治フェーズ
     if (activeScenario === 'GRACEFUL_US') {
@@ -7975,6 +8163,18 @@ function simulateTick() {
 
     hegemonId = -1;
     let maxScore = -1;
+    // 傀儡国の合計を宗主国ごとに1回だけ集計する（従来は国家×国家の走査）。
+    const puppetTotals = {};
+    nations.forEach(p => {
+        if (p.isPuppet && !p.isDead) {
+            let agg = puppetTotals[p.masterId];
+            if (!agg) agg = puppetTotals[p.masterId] = { gdp: 0, pop: 0, mil: 0, tiles: 0 };
+            agg.gdp += p.gdp;
+            agg.pop += p.pop;
+            agg.mil += p.getMilitaryPower();
+            agg.tiles += p.tiles.length;
+        }
+    });
     nations.forEach(n => {
         if (!n.isDead) {
             // Calculate total power including puppets
@@ -7984,14 +8184,13 @@ function simulateTick() {
             let totalTiles = n.tiles.length;
 
             if (!n.isPuppet) {
-                nations.forEach(p => {
-                    if (p.isPuppet && p.masterId === n.id && !p.isDead) {
-                        totalGdp += p.gdp;
-                        totalPop += p.pop;
-                        totalMil += p.getMilitaryPower();
-                        totalTiles += p.tiles.length;
-                    }
-                });
+                const agg = puppetTotals[n.id];
+                if (agg) {
+                    totalGdp += agg.gdp;
+                    totalPop += agg.pop;
+                    totalMil += agg.mil;
+                    totalTiles += agg.tiles;
+                }
             }
 
             // Score = GDP + (Pop/100) + (Mil*10) + (Tiles*50)
@@ -8009,11 +8208,8 @@ function simulateTick() {
         if (h && totalLandTiles > 0) {
              // Calculate total tiles including puppets for hegemony status
              let totalHegemonTiles = h.tiles.length;
-             nations.forEach(p => {
-                 if (p.isPuppet && p.masterId === h.id && !p.isDead) {
-                     totalHegemonTiles += p.tiles.length;
-                 }
-             });
+             const agg = puppetTotals[h.id];
+             if (agg) totalHegemonTiles += agg.tiles;
 
              const ratio = totalHegemonTiles / totalLandTiles;
              // ユーザー要望により閾値を緩和
@@ -11368,7 +11564,7 @@ function manageAlliedNations() {
         return;
     }
 
-    const totalLandTiles = grid.filter(t => t !== 0).length;
+    const totalLandTiles = getLandTileCount();
     let internationalTiles = 0;
     international.members.forEach(mId => {
         const m = nations.find(nat => nat.id === mId);
@@ -12003,8 +12199,10 @@ function renderPolicyTree(n) {
     panel.innerHTML = html;
 }
 
+let logElementCache = null;
 function log(msg, className) {
-    const logEl = document.getElementById('log');
+    if (!logElementCache) logElementCache = document.getElementById('log');
+    const logEl = logElementCache;
     const line = document.createElement('div');
     line.innerText = `[Y${year}] ${msg}`;
     if (className) line.className = className;
