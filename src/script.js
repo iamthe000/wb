@@ -194,6 +194,104 @@ function leaderTraitOf(n) {
     return (n && LEADER_TRAITS[n.leaderTrait]) || null;
 }
 
+// 国家性格ベクトル。各軸 -1..1。政体・ドクトリンから初期値を引き、
+// 派閥と歴史（戦争・平和・繁栄）でゆっくり漂う。開戦効用・対象選定・
+// 同盟閾値・予算配分・傀儡圧力に接続する。
+const PERSONALITY_AXES = ['expansion', 'commerce', 'military', 'reform', 'risk'];
+function defaultPersonality(n) {
+    const jitter = () => (Math.random() - 0.5) * 0.7;
+    const base = { expansion: 0, commerce: 0, military: 0, reform: 0, risk: 0 };
+    if (n.aiDoctrine === 'AGGRESSIVE' || n.isGrandEmpire) {
+        base.expansion += 0.55; base.military += 0.5; base.risk += 0.35; base.commerce -= 0.2;
+    } else if (n.aiDoctrine === 'DIPLOMATIC') {
+        base.commerce += 0.5; base.reform += 0.35; base.expansion -= 0.3; base.risk -= 0.25;
+    }
+    if (n.sysBroad === '民主主義') { base.reform += 0.35; base.commerce += 0.2; }
+    if (n.sysBroad === '全体主義') { base.military += 0.3; base.reform -= 0.4; }
+    for (const axis of PERSONALITY_AXES) base[axis] = clamp(base[axis] + jitter(), -1, 1);
+    return base;
+}
+function normalizePersonality(value, n) {
+    const base = defaultPersonality(n);
+    const out = {};
+    for (const axis of PERSONALITY_AXES) {
+        out[axis] = (value && Number.isFinite(value[axis]))
+            ? clamp(value[axis], -1, 1) : base[axis];
+    }
+    return out;
+}
+function personalityOf(n) {
+    if (!n) return { expansion: 0, commerce: 0, military: 0, reform: 0, risk: 0 };
+    if (!n.personality) n.personality = normalizePersonality(null, n);
+    return n.personality;
+}
+// 性格の年次ドリフト。派閥と直近の状態へ少しずつ寄る。
+function driftPersonality(n) {
+    const pers = personalityOf(n);
+    const f = n.factions || {};
+    const targets = {
+        expansion: (n.aiDoctrine === 'AGGRESSIVE' ? 0.45 : n.aiDoctrine === 'DIPLOMATIC' ? -0.3 : 0)
+            + ((f.military ?? 25) - 25) * 0.012,
+        commerce: (n.aiDoctrine === 'DIPLOMATIC' ? 0.45 : 0) + (n.sysBroad === '民主主義' ? 0.2 : 0),
+        military: ((f.military ?? 25) - 25) * 0.02 + (n.atWarWith.length > 0 ? 0.25 : -0.05),
+        reform: ((f.reform ?? 25) - 25) * 0.02 + (n.sysBroad === '民主主義' ? 0.3 : -0.1),
+        risk: (n.stability > 70 ? 0.15 : -0.2) + (leaderTraitOf(n)?.ambitionMul ? 0.3 : 0)
+    };
+    for (const axis of PERSONALITY_AXES) {
+        pers[axis] = clamp(pers[axis] + (clamp(targets[axis], -1, 1) - pers[axis]) * 0.03
+            + (Math.random() - 0.5) * 0.01, -1, 1);
+    }
+}
+
+// 予算配分。産業/軍事/福祉/研究の4分野で合計1。数年ごとに
+// ドクトリン・派閥・脅威・安定度・性格から決め直し、トレードオフを持つ。
+const BUDGET_FIELDS = ['industry', 'military', 'welfare', 'research'];
+function normalizeBudgetAllocation(value) {
+    const base = { industry: 0.3, military: 0.25, welfare: 0.25, research: 0.2 };
+    const out = {};
+    let total = 0;
+    for (const field of BUDGET_FIELDS) {
+        out[field] = (value && Number.isFinite(value[field]))
+            ? Math.max(0.03, value[field]) : base[field];
+        total += out[field];
+    }
+    for (const field of BUDGET_FIELDS) out[field] /= total;
+    return out;
+}
+function decideBudgetAllocation(n) {
+    const pers = personalityOf(n);
+    const f = n.factions || {};
+    const atWar = n.atWarWith.length > 0;
+    // 脅威: 交戦中か、隣接する格上国がいるほど軍事へ寄せる。
+    let threat = atWar ? 1 : 0;
+    if (!atWar) {
+        const own = getNationPowerScore(n);
+        const strongerNeighbor = nations.some(other =>
+            !other.isDead && other.id !== n.id && !n.allies.includes(other.id)
+            && isNeighbor(n, other) && getNationPowerScore(other) > own * 1.3);
+        if (strongerNeighbor) threat = 0.6;
+    }
+    const maxTech = Math.max(0, ...nations.filter(o => !o.isDead).map(o => o.tech || 0));
+    const techLag = Math.max(0, maxTech - (n.tech || 0));
+    const weights = {
+        industry: 1 + pers.commerce * 0.5 + (n.industry < 50 ? 0.45 : 0),
+        military: 0.75 + threat * 1.1 + pers.military * 0.55 + pers.expansion * 0.3
+            + ((f.military ?? 25) - 25) * 0.015,
+        welfare: 0.8 + (n.stability < 55 ? 0.8 : 0) + ((f.populace ?? 25) - 25) * 0.02
+            + (n.regimeSupport < 45 ? 0.4 : 0),
+        research: 0.7 + techLag * 0.55 + pers.reform * 0.3 + (n.tech >= 2 ? 0.2 : 0)
+    };
+    for (const field of BUDGET_FIELDS) weights[field] = Math.max(0.15, weights[field]);
+    n.budgetAllocation = normalizeBudgetAllocation(weights);
+    n.budgetReviewYear = year;
+    return n.budgetAllocation;
+}
+function budgetOf(n) {
+    if (!n.budgetAllocation) n.budgetAllocation = normalizeBudgetAllocation(null);
+    if (year - (n.budgetReviewYear || 0) >= 5) decideBudgetAllocation(n);
+    return n.budgetAllocation;
+}
+
 const REGIME_FALLBACK = {
     '民主主義': REGIME_PROFILES['議院内閣制'],
     '権威主義': REGIME_PROFILES['絶対君主制'],
@@ -245,6 +343,18 @@ function ensurePoliticalState(n) {
     if (typeof n.leaderParanoia !== 'boolean') n.leaderParanoia = false;
     // 指導者の性格（好戦的・改革派・有能）。交代時に抽選され、旧セーブでは無し。
     if (!LEADER_TRAITS[n.leaderTrait]) n.leaderTrait = null;
+    // 国家性格ベクトル（政体とは別に生成され、歴史でゆっくり変化する）。
+    n.personality = normalizePersonality(n.personality, n);
+    // 予算配分（産業/軍事/福祉/研究）と研究ポイント。旧セーブでは既定配分。
+    n.budgetAllocation = normalizeBudgetAllocation(n.budgetAllocation);
+    if (!Number.isFinite(n.budgetReviewYear)) n.budgetReviewYear = 0;
+    if (!Number.isFinite(n.researchPoints)) n.researchPoints = 0;
+    // 傀儡の自治度・不満。旧セーブの傀儡は中程度から始める。
+    if (!Number.isFinite(n.puppetAutonomy)) n.puppetAutonomy = 30;
+    n.puppetAutonomy = clamp(n.puppetAutonomy, 0, 100);
+    if (!Number.isFinite(n.puppetDiscontent)) n.puppetDiscontent = 25;
+    n.puppetDiscontent = clamp(n.puppetDiscontent, 0, 100);
+    if (!n.warStartTiles || typeof n.warStartTiles !== 'object') n.warStartTiles = {};
     n.factions = normalizeFactions(n.factions, n);
     return n;
 }
@@ -5831,6 +5941,7 @@ function handlePolitics(n) {
     if (n.isDead) return;
 
     ensurePoliticalState(n);
+    driftPersonality(n);
     const profile = getRegimeProfile(n);
     // 統治安定度は詳細政体の性格・技術・正統性で決まる。
     n.governance = clamp(profile.gov + (n.tech * 5) + n.legitimacy * 0.08
@@ -5879,34 +5990,54 @@ function handlePolitics(n) {
         }
     }
 
-    // 傀儡国の独立判定
+    // 傀儡国の自治度・不満と独立判定。
+    // 不満は支配期間・文化/宗教差・宗主国の戦争動員・自治の低さで蓄積し、
+    // 自治が高いほど・宗主国が安定して強いほど収まる。不満が限界を超えると
+    // 独立戦争になり、中程度でも宗主国が弱れば平和的独立があり得る。
     if (n.isPuppet) {
         const master = nations.find(m => m.id === n.masterId);
-        
-        // 1. 宗主国が消滅している場合 -> 即時独立
         if (!master || master.isDead) {
             declareIndependence(n);
-        }
-        // 2. 機会主義的独立 (宗主国が不安定かつ自国が安定)
-        // 徹底抗戦モードでは独立不可
-        else if (activeScenario !== 'TOTALLER_KRIEG') {
-            // 海を隔てているかチェック
-            let isSeparated = false;
-            if (n.tiles.length > 0 && master.tiles.length > 0) {
-                 const myTile = n.cities.length > 0 ? n.cities[0].tileIdx : n.tiles[0];
-                 const masterTile = master.cities.length > 0 ? master.cities[0].tileIdx : master.tiles[0];
-                 // Check if continent map is valid (not -1) and different
-                 if (continentMap[myTile] !== -1 && continentMap[masterTile] !== -1 && continentMap[myTile] !== continentMap[masterTile]) {
-                     isSeparated = true;
-                 }
+        } else if (activeScenario !== 'TOTALLER_KRIEG') {
+            const duration = Math.max(0, year - (n.puppetSince || year));
+            let delta = 0.25 + Math.min(0.8, duration * 0.02);
+            if (n.religion !== master.religion) delta += 0.45;
+            if (n.cultureType !== master.cultureType) delta += 0.35;
+            if (master.atWarWith.length > 0) delta += 0.7; // 戦争動員の負担
+            if (master.stability < 40) delta += 0.6;
+            delta -= n.puppetAutonomy * 0.022;
+            if (master.stability > 75 && getNationPowerScore(master) > getNationPowerScore(n) * 2.5) {
+                delta -= 0.5;
             }
-
-            // 海を隔てている場合、独立確率が大幅に上昇し、宗主国の安定度条件が緩和される
-            let independenceThreshold = isSeparated ? 60 : 30; // 宗主国の安定度が60未満でも独立チャンス
-            let chance = isSeparated ? 0.02 : 0.005;
-
-            if (n.stability > 70 && master.stability < independenceThreshold && Math.random() < chance) {
+            n.puppetDiscontent = clamp((n.puppetDiscontent ?? 25) + delta, 0, 100);
+            // 不満が高いと宗主国は自治を譲歩し、自治は不満を和らげる。
+            if (n.puppetDiscontent > 60) {
+                n.puppetAutonomy = clamp(n.puppetAutonomy + 0.8, 0, 90);
+            } else if (master.stability > 75) {
+                n.puppetAutonomy = clamp(n.puppetAutonomy - 0.15, 5, 90);
+            }
+            const powerRatio = getNationPowerScore(n) / Math.max(1, getNationPowerScore(master));
+            const separated = n.cities.length > 0 && master.cities.length > 0
+                && continentMap[n.cities[0].tileIdx] !== -1
+                && continentMap[master.cities[0].tileIdx] !== -1
+                && continentMap[n.cities[0].tileIdx] !== continentMap[master.cities[0].tileIdx];
+            if (n.puppetDiscontent >= 85 && powerRatio > 0.3 && Math.random() < 0.10) {
+                // 独立戦争: 宣言と同時に宗主国へ開戦する。
+                log(`独立戦争: ${n.name}は宗主国${master.name}の支配に耐えかね、武力で独立を勝ち取ろうとしています！`, "log-war");
+                n.addHistory(`独立戦争: ${master.name}に対して蜂起`);
                 declareIndependence(n);
+                n.puppetDiscontent = 30;
+                declareWar(n, master, false, true);
+            } else {
+                let chance = 0;
+                if (n.puppetDiscontent > 60) chance += (n.puppetDiscontent - 60) * 0.0006;
+                if (master.stability < 35) chance += 0.006;
+                if (separated) chance += 0.004;
+                if (powerRatio > 0.8) chance += 0.004;
+                if (n.stability > 60 && Math.random() < chance) {
+                    declareIndependence(n);
+                    n.puppetDiscontent = 20;
+                }
             }
         }
     }
@@ -7724,18 +7855,24 @@ function simulateTick() {
         if (growth < -0.01) growth = -0.01; // 急激な減少を抑える
         n.pop = Math.floor(n.pop * (1 + growth));
         
-        // GDP成長: 工業力と人口、技術（人口依存度を下げる）
+        // GDP成長: 工業力と人口、技術（人口依存度を下げる）。
+        // 予算配分の産業比率が高いほど成長し、福祉比率は安定・支持を支える。
+        const budget = budgetOf(n);
         const domesticBonus = isIsolationistNation(n) ? 1.75 : 1;
         n.gdp += ((n.industry * 2) + (n.pop * 0.002) * (1 + n.tech)) * domesticBonus
-            * getRegimeProfile(n).economy * (leaderTraitOf(n)?.economyMul || 1);
+            * getRegimeProfile(n).economy * (leaderTraitOf(n)?.economyMul || 1)
+            * (0.72 + budget.industry * 1.15);
+        n.industry += budget.industry * 0.55 * (n.tech >= 2 ? 1.3 : 0.7);
+        n.stability = clamp(n.stability + (budget.welfare - 0.22) * 1.1, 0, 100);
+        n.regimeSupport = clamp((n.regimeSupport ?? 50) + (budget.welfare - 0.22) * 0.9, 0, 100);
         if (isIsolationistNation(n)) {
             n.industry += 0.25;
             n.stability = Math.min(100, n.stability + 0.12);
         }
         
-        // 軍備増強: GDPの一部を軍事費へ
-        let milBudget = n.gdp * 0.1;
-        if (n.atWarWith.length > 0) milBudget = n.gdp * 0.3; // 戦時体制
+        // 軍備増強: 予算配分の軍事比率で決まる。戦時は配分を上回って動員する。
+        let milBudget = n.gdp * (0.04 + budget.military * 0.35);
+        if (n.atWarWith.length > 0) milBudget = Math.max(milBudget, n.gdp * 0.3); // 戦時体制
 
         // 兵士雇用 / 維持。補充は人口・GDPに比例し、大国ほど速く立て直す。
         // 維持費が軍事予算を超える分は兵力が少しずつ目減りする。
@@ -7759,18 +7896,32 @@ function simulateTick() {
             n.industry = Math.max(industryCap, n.industry * 0.995);
         }
         
-        // 技術発展 / 戦車製造
-        if (n.tech < 4 && Math.random() < 0.01) {
-            let nextTech = n.tech + 1;
-            let requiredYear = 0;
-            if (nextTech === 1) requiredYear = 0;
-            else if (nextTech === 2) requiredYear = 1700;
-            else if (nextTech === 3) requiredYear = 1900;
-            else if (nextTech === 4) requiredYear = 2020;
-            
-            if (n.gdp > 3000 * (n.tech + 1) && year >= requiredYear) {
+        // 技術発展: 研究予算で研究ポイントを蓄積し、閾値で技術が上がる。
+        // 先行国がいる技術は拡散でキャッチアップが速く、年代ゲートも緩む。
+        if (n.tech < 4) {
+            const maxTech = Math.max(0, ...nations.filter(o => !o.isDead).map(o => o.tech || 0));
+            const lag = Math.max(0, maxTech - n.tech);
+            let gain = budget.research * (4.4 + Math.min(6, n.gdp / 1250))
+                * (0.7 + n.industry / 90);
+            gain *= 1 + lag * 0.85; // 拡散によるキャッチアップ
+            // 同盟国・隣接国に先行技術があればさらに速い。
+            const hasAdvancedPartner = nations.some(o =>
+                !o.isDead && o.id !== n.id && (o.tech || 0) > n.tech
+                && (n.allies.includes(o.id) || isNeighbor(n, o)));
+            if (hasAdvancedPartner) gain *= 1.5;
+            n.researchPoints = (n.researchPoints || 0) + gain;
+            const nextTech = n.tech + 1;
+            const requiredYear = nextTech === 1 ? 0
+                : nextTech === 2 ? 1700 : nextTech === 3 ? 1900 : 2020;
+            const threshold = 9 * Math.pow(nextTech, 1.6);
+            // 先行国が既に持つ技術は、年代ゲートを最大120年緩める。
+            const effectiveRequiredYear = lag > 0 ? requiredYear - 120 : requiredYear;
+            if (n.researchPoints >= threshold && year >= effectiveRequiredYear
+                && n.gdp > 1400 * nextTech) {
+                n.researchPoints -= threshold;
                 n.tech++;
                 log(`${n.name}の技術レベルが「${TECH_LEVELS[n.tech]}」に向上しました！`, "log-info");
+                n.addHistory(`技術向上: ${TECH_LEVELS[n.tech]}`);
             }
         }
         // 戦車・艦船にも産業規模に応じた保有上限を設ける。
@@ -8056,6 +8207,9 @@ function simulateTick() {
         // 同盟の結成と維持は外交対象とは別に毎年判定する。
         maintainAlliances(n);
         tryFormAlliance(n);
+        // 傀儡圧力スロット（通常外交とは独立）。
+        evaluatePuppetPressure(n);
+        if (n.isDead) return;
 
         // 和平判定: 交戦ペア全件を、対象選択や早期returnより前に判定する。
         // 二重判定を避けるため小さいID側からだけ呼ぶ。
@@ -8245,7 +8399,9 @@ function simulateTick() {
             && (isHomeIslandDefenseWar || neighbor || canNavalInvade)
             && (isHomeIslandDefenseWar || !isInTruce(n, target))
             && !isPowerGuardBlocked(n, target, n.relations[target.id], isHomeIslandDefenseWar)
-            && (isHomeIslandDefenseWar || shouldOpenAnotherWar(n, target))) {
+            && (isHomeIslandDefenseWar || shouldOpenAnotherWar(n, target))
+            && (isHomeIslandDefenseWar
+                || Math.random() < relationWarChance(n, target, n.relations[target.id], warThreshold))) {
                 if (!n.atWarWith.includes(target.id)) {
                 // 傀儡国は主人に逆らわない
                 if (n.isPuppet && n.masterId === target.id) return;
@@ -8289,8 +8445,10 @@ function simulateTick() {
             ambitionChance *= 0.05;
         }
 
+        const ambitionUtilityMul = clamp(0.35 + warUtility(n, target) * 0.45, 0.08, 2.2);
         if ((neighbor || canNavalInvade) && shouldOpenAnotherWar(n, target) && !isInTruce(n, target)
-            && n.getMilitaryPower() > target.getMilitaryPower() * ambitionThreshold && Math.random() < ambitionChance) {
+            && n.getMilitaryPower() > target.getMilitaryPower() * ambitionThreshold
+            && Math.random() < ambitionChance * ambitionUtilityMul) {
             if (!n.atWarWith.includes(target.id)) {
                 // 傀儡国は主人に逆らわない
                 if (n.isPuppet && n.masterId === target.id) return;
@@ -8306,49 +8464,7 @@ function simulateTick() {
             }
         }
 
-        // 領土的に明らかに邪魔な格下国への圧力。
-        // まず傀儡化を要求し、数年応じなければ傀儡化を戦争目的に開戦する。
-        // 格上・同盟国・他国の傀儡国には仕掛けず、停戦中は戦争に発展させない。
-        if (!n.isPuppet && !target.isPuppet && !n.atWarWith.includes(target.id)
-            && !n.allies.includes(target.id)
-            && !(n.allianceId !== -1 && n.allianceId === target.allianceId)
-            && !isDefensiveNation(n) && n.stability > 40
-            && !(n.sysBroad === '民主主義' && target.sysBroad === '民主主義' && n.relations[target.id] > -80)
-            && target.tiles.length < n.tiles.length
-            && getNationPowerScore(target) <= getNationPowerScore(n) * 0.6
-            && getCoalitionPowerScore(target) <= getNationPowerScore(n) * 1.2
-            && getTerritorialObstruction(n, target)) {
-            n.puppetDemandAt ??= {};
-            const demandedAt = n.puppetDemandAt[target.id];
-            if (demandedAt === undefined || year - demandedAt > 10) {
-                const demandChance = n.aiDoctrine === 'AGGRESSIVE' || n.isGrandEmpire ? 0.4
-                    : (n.aiDoctrine === 'DIPLOMATIC' ? 0.08 : 0.25);
-                if (Math.random() < demandChance) {
-                    n.puppetDemandAt[target.id] = year;
-                    n.relations[target.id] = clamp((n.relations[target.id] ?? 0) - 15, -100, 100);
-                    target.relations[n.id] = clamp((target.relations[n.id] ?? 0) - 15, -100, 100);
-                    log(`外交圧力: ${n.name}は領土の接続を妨げる${target.name}に傀儡化を要求しました。`, "log-war");
-                    n.addHistory(`外交圧力: ${target.name}へ傀儡化を要求`);
-                    target.addHistory(`外交圧力: ${n.name}から傀儡化を要求される`);
-                }
-            } else if (year - demandedAt >= 3) {
-                // 圧倒的格差で不安定な国は、戦争前に屈服することがある（領土は保たれる）。
-                const powerRatio = getNationPowerScore(target) / Math.max(1, getNationPowerScore(n));
-                const submitChance = powerRatio <= 0.35 && target.stability < 60 ? 0.15 : 0;
-                if (Math.random() < submitChance) {
-                    acceptPuppetDemand(n, target);
-                    return;
-                }
-                const warChance = n.aiDoctrine === 'AGGRESSIVE' || n.isGrandEmpire ? 0.45 : 0.3;
-                if (!isInTruce(n, target) && shouldOpenAnotherWar(n, target) && Math.random() < warChance) {
-                    n.warGoalPuppet ??= {};
-                    n.warGoalPuppet[target.id] = year;
-                    log(`外交圧力: 要求に応じない${target.name}に対し、${n.name}は傀儡化を目的に開戦しました！`, "log-war");
-                    declareWar(n, target);
-                }
-            }
-        }
-
+        // 傀儡圧力は evaluatePuppetPressure スロットで判定する。
         // 自国の島に外国領が存在する場合は、孤立主義でも即時に排除戦争へ移行する。
         if (isDefensiveNation(n) && hasHomeIslandEnemy && !n.atWarWith.includes(target.id)) {
             n.isolationWarTargets = n.isolationWarTargets || {};
@@ -9015,7 +9131,20 @@ function applyYearlyRelationDrift(nation) {
         const otherId = Number(idKey);
         let value = nation.relations[idKey] ?? 0;
         value += -value * 0.02;
-        if ((nation.allies || []).includes(otherId)) value += 1;
+        if ((nation.allies || []).includes(otherId)) {
+            value += 1;
+            // 同盟の内部摩擦: ブロックが大きいほど、戦争負担が偏るほど関係が削れる。
+            if (nation.allianceId !== -1) {
+                const block = alliances.find(a => a.id === nation.allianceId);
+                const blockSize = block ? block.members.length : 0;
+                if (blockSize >= 6) value -= (blockSize - 5) * 0.38;
+            }
+            const otherNation = nations.find(o => o.id === otherId);
+            if (otherNation) {
+                if (nation.atWarWith.length > 0 && otherNation.atWarWith.length === 0) value -= 0.8;
+                if (nation.atWarWith.length === 0 && otherNation.atWarWith.length > 0) value -= 0.3;
+            }
+        }
         const other = nations.find(otherNation => otherNation.id === otherId);
         if (other && !other.isDead) {
             // 宗教・体制の近さは毎年少しずつ関係を押し上げる。
@@ -9104,6 +9233,8 @@ function acceptPuppetDemand(master, target) {
     target.isPuppet = true;
     target.masterId = master.id;
     target.puppetSince = year;
+    target.puppetAutonomy = 15;
+    target.puppetDiscontent = 35;
     target.updateName();
     master.relations[target.id] = 100;
     target.relations[master.id] = 100;
@@ -9169,6 +9300,47 @@ function cleanupAlliances() {
     }
 }
 
+// 同盟ブロックからの離脱。alliesリストとメンバー両方から外れる。
+function leaveAllianceBlock(nation, reason = '') {
+    if (!nation || nation.allianceId === -1) return;
+    const alliance = alliances.find(a => a.id === nation.allianceId);
+    if (alliance) {
+        alliance.members = alliance.members.filter(id => id !== nation.id);
+        alliance.members.forEach(memberId => {
+            const member = nations.find(m => m.id === memberId);
+            if (member) member.allies = member.allies.filter(id => id !== nation.id);
+        });
+        alliance.addHistory(`${nation.name}が同盟を離脱しました。`);
+        log(`同盟離脱: ${nation.name}が「${alliance.name}」を離脱しました。${reason}`, "log-info");
+        nation.addHistory(`同盟離脱: 「${alliance.name}」から離脱`);
+    }
+    nation.allies = nation.allies.filter(allyId => {
+        const ally = nations.find(m => m.id === allyId);
+        return ally && ally.allianceId !== nation.allianceId;
+    });
+    nation.allianceId = -1;
+    cleanupAlliances();
+}
+
+// 支配的ブロック（領土比率最大の同盟）。対覇権バランシングの名指し対象。
+function getDominantBloc() {
+    const living = nations.filter(n => !n.isDead);
+    const totalTiles = living.reduce((sum, n) => sum + n.tiles.length, 0);
+    if (totalTiles === 0) return null;
+    let best = null;
+    alliances.forEach(alliance => {
+        const members = alliance.members
+            .map(id => nations.find(n => n.id === id))
+            .filter(m => m && !m.isDead);
+        if (members.length < 2) return;
+        const tiles = members.reduce((sum, m) => sum + m.tiles.length, 0);
+        const power = members.reduce((sum, m) => sum + getNationPowerScore(m), 0);
+        const ratio = tiles / totalTiles;
+        if (!best || ratio > best.ratio) best = { alliance, members, tiles, power, ratio };
+    });
+    return best;
+}
+
 function maintainAlliances(nation) {
     if (!nation || nation.isDead || nation.isPuppet) return;
     [...(nation.allies || [])].forEach(allyId => {
@@ -9181,6 +9353,14 @@ function maintainAlliances(nation) {
         const relation = ((nation.relations[ally.id] ?? 0) + (ally.relations[nation.id] ?? 0)) / 2;
         const limit = getSharedEnemy(nation, ally) ? -50 : -30;
         if (relation < limit && Math.random() < 0.35) breakAlliance(nation, ally);
+        // 巨大ブロックからの離脱・分裂: 関係が冷え、共通の敵もいなければ抜ける。
+        if (nation.allianceId !== -1 && nation.allianceId === ally.allianceId) {
+            const block = alliances.find(a => a.id === nation.allianceId);
+            if (block && block.members.length >= 8 && relation < 0
+                && !getSharedEnemy(nation, ally) && Math.random() < 0.06) {
+                leaveAllianceBlock(nation, '（ブロック内の摩擦）');
+            }
+        }
     });
 }
 
@@ -9209,6 +9389,11 @@ function tryFormAlliance(nation) {
     let best = null;
     let bestScore = -Infinity;
     let bestChance = 0;
+    let bestAntiHegemon = false;
+    // 対覇権バランシング: 領土比率30%超の支配的ブロックを脅威として名指しする。
+    const dominant = getDominantBloc();
+    const antiHegemonActive = dominant && dominant.ratio >= 0.3
+        && nation.allianceId !== dominant.alliance.id;
 
     nations.forEach(candidate => {
         if (!candidate || candidate.isDead || candidate.id === nation.id || candidate.isPuppet) return;
@@ -9252,6 +9437,11 @@ function tryFormAlliance(nation) {
         const maxTech = Math.max(nation.tech || 0, candidate.tech || 0);
         if (maxTech >= 3) threshold -= 8;
         else if (maxTech >= 2) threshold -= 4;
+        const antiHegemon = antiHegemonActive && candidate.allianceId !== dominant.alliance.id;
+        if (antiHegemon) threshold -= 20;
+        // 性格: 商業・改革志向は同盟に積極的、拡張志向は慎重。
+        threshold -= personalityOf(nation).commerce * 6 + personalityOf(nation).reform * 4;
+        threshold += personalityOf(nation).expansion * 5;
         if (isInTruce(nation, candidate)) threshold += 20;
         if (nation.isGrandEmpire || candidate.isGrandEmpire) threshold += 15;
         const isolationist = isIsolationistNation(nation) || isIsolationistNation(candidate);
@@ -9280,6 +9470,7 @@ function tryFormAlliance(nation) {
         const joiningSize = Math.max(ownAllianceSize,
             candidate.allianceId !== -1
                 ? (alliances.find(a => a.id === candidate.allianceId)?.members.length ?? 1) : 0);
+        if (antiHegemon) chance += 0.10;
         if (joiningSize > 0) chance += 0.03;
         if (joiningSize >= 12) chance *= 0.15;
         else if (joiningSize >= 8) chance *= 0.35;
@@ -9298,16 +9489,60 @@ function tryFormAlliance(nation) {
         const powerRatio = candidatePower / Math.max(1, ownPower);
         if (powerRatio > 4 || powerRatio < 0.25) score -= 10;
 
+        if (antiHegemon) score += 30;
         if (score > bestScore) {
             bestScore = score;
             best = candidate;
             bestChance = chance;
+            bestAntiHegemon = antiHegemon;
         }
     });
 
-    if (best && Math.random() < bestChance) formAlliance(nation, best);
+    if (best && Math.random() < bestChance) {
+        formAlliance(nation, best);
+        if (bestAntiHegemon && dominant) {
+            log(`対覇権: ${nation.name}と${best.name}は支配的ブロック「${dominant.alliance.name}」に対抗するため結束しました。`, "log-peace");
+            nation.addHistory(`対覇権: 「${dominant.alliance.name}」への対抗同盟`);
+            best.addHistory(`対覇権: 「${dominant.alliance.name}」への対抗同盟`);
+        }
+    }
 }
 
+
+// 戦争スコア。n から見た戦況を -100..100 で表す。
+// 国力比・戦争貢献の差・開戦時からの領土増減・安定度差・首都への接近・
+// 戦争期間（長期化は優勢側の得点を削る）で決める。
+function getWarScore(n, enemy) {
+    if (!n || !enemy) return 0;
+    const powerRatio = getPeacePowerScore(n) / Math.max(1, getPeacePowerScore(enemy));
+    let score = clamp(Math.log2(Math.max(0.05, powerRatio)) * 26, -55, 55);
+    const contribDiff = getWarContribution(n, enemy) - getWarContribution(enemy, n);
+    score += clamp(contribDiff * 0.6, -20, 20);
+    const startTiles = n.warStartTiles?.[enemy.id];
+    if (Number.isFinite(startTiles) && startTiles > 0) {
+        score += clamp((n.tiles.length - startTiles) / startTiles * 90, -25, 25);
+    }
+    const enemyStart = enemy.warStartTiles?.[n.id];
+    if (Number.isFinite(enemyStart) && enemyStart > 0) {
+        score += clamp((enemyStart - enemy.tiles.length) / enemyStart * 90, -25, 25);
+    }
+    score += clamp((n.stability - enemy.stability) * 0.18, -12, 12);
+    // 首都接近: 敵首都の周囲に自国領があれば圧迫できている。
+    const enemyCapital = enemy.cities[0]?.tileIdx;
+    if (Number.isInteger(enemyCapital)) {
+        const cx = enemyCapital % width, cy = Math.floor(enemyCapital / width);
+        let pressure = 0;
+        for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+            const nx = cx + dx, ny = cy + dy;
+            if (nx >= 0 && nx < width && ny >= 0 && ny < height
+                && ownerGrid[ny * width + nx] === n.id) pressure++;
+        }
+        score += Math.min(15, pressure * 2);
+    }
+    const duration = getWarDuration(n, enemy);
+    if (score > 0) score -= Math.min(18, Math.max(0, duration - 6) * 1.2);
+    return clamp(score, -100, 100);
+}
 
 // 和平判定。外交対象の選択や早期return（防衛国家・経済大国・民主国同士）に
 // 依存せず、交戦ペア全件を毎年判定する。旧仕様では弱国→富裕国や
@@ -9333,6 +9568,12 @@ function evaluatePeacePair(n, target) {
             if (n.stability < 45 || target.stability < 45) peaceChance += 0.06;
         }
         if (n.relations[target.id] > -20) peaceChance += 0.02;
+            // 戦争スコア: 劣勢側は降伏しやすく、優勢側は目的達成で早期終戦する。
+            const warScore = getWarScore(n, target);
+            const absScore = Math.abs(warScore);
+            if (absScore >= 45) peaceChance += 0.07;
+            if (absScore >= 65) peaceChance += 0.10;
+            if (warDuration >= 3 && absScore >= 35) peaceChance += 0.03;
         peaceChance += (n.aiWarWeariness + target.aiWarWeariness) / 1800;
         if (n.stability < 50 || target.stability < 50) peaceChance += 0.03;
     
@@ -9366,10 +9607,94 @@ function evaluatePeacePair(n, target) {
                         ? 'PUPPET' : (Math.random() < 0.55 ? 'ANNEX_BORDER' : 'PARTIAL_PEACE'))
                     : choosePeaceTypeByPower(n, target, warDuration, roughTerrainRatio);
                 concludePeace(n, target, type);
-            } else {
-                concludePeace(n, target, choosePeaceTypeByPower(n, target, warDuration, roughTerrainRatio));
+            } else if (absScore >= 68) {
+                    // 決定的優勢: 優勢側が条件を決める。
+                    const winnerSide = warScore > 0 ? n : target;
+                    const loserSide = warScore > 0 ? target : n;
+                    const type = (loserSide.stability < 40 || loserSide.cities.length <= 2)
+                        && winnerSide.warGoalPuppet?.[loserSide.id] !== undefined
+                        ? 'PUPPET' : 'ANNEX_BORDER';
+                    concludePeace(winnerSide, loserSide, type);
+                } else if (absScore >= 48) {
+                    concludePeace(n, target, Math.random() < 0.6 ? 'ANNEX_BORDER' : 'PARTIAL_PEACE');
+                } else {
+                    concludePeace(n, target, choosePeaceTypeByPower(n, target, warDuration, roughTerrainRatio));
+                }
+        }
+}
+
+
+// 傀儡圧力スロット。通常外交の対象選択とは独立に、領土的に邪魔な格下国を
+// 毎年走査して最も圧力をかけやすい相手に判定する。要求タイマーは
+// 対象に選ばれなくても自動で進む（屈服判定・開戦判定）。
+function evaluatePuppetPressure(nation) {
+    if (!nation || nation.isDead || nation.isPuppet) return;
+    const candidates = nations.filter(target =>
+        target && !target.isDead && target.id !== nation.id && !target.isPuppet
+        && !nation.atWarWith.includes(target.id)
+        && !nation.allies.includes(target.id)
+        && !(nation.allianceId !== -1 && nation.allianceId === target.allianceId)
+        && target.tiles.length < nation.tiles.length
+        && getNationPowerScore(target) <= getNationPowerScore(nation) * 0.6
+        && getCoalitionPowerScore(target) <= getNationPowerScore(nation) * 1.2
+        && isNeighbor(nation, target));
+    // 要求済みの相手を最優先し、次に弱い相手から見る。
+    candidates.sort((a, b) => {
+        const aDemanded = nation.puppetDemandAt?.[a.id] !== undefined ? 0 : 1;
+        const bDemanded = nation.puppetDemandAt?.[b.id] !== undefined ? 0 : 1;
+        return aDemanded - bDemanded
+            || getNationPowerScore(a) - getNationPowerScore(b);
+    });
+    for (const target of candidates) {
+        if (!getTerritorialObstruction(nation, target)
+            && nation.puppetDemandAt?.[target.id] === undefined) continue;
+    // 領土的に明らかに邪魔な格下国への圧力。
+    // まず傀儡化を要求し、数年応じなければ傀儡化を戦争目的に開戦する。
+    // 格上・同盟国・他国の傀儡国には仕掛けず、停戦中は戦争に発展させない。
+    if (!nation.isPuppet && !target.isPuppet && !nation.atWarWith.includes(target.id)
+        && !nation.allies.includes(target.id)
+        && !(nation.allianceId !== -1 && nation.allianceId === target.allianceId)
+        && !isDefensiveNation(nation) && nation.stability > 40
+        && !(nation.sysBroad === '民主主義' && target.sysBroad === '民主主義' && nation.relations[target.id] > -80)
+        && target.tiles.length < nation.tiles.length
+        && getNationPowerScore(target) <= getNationPowerScore(nation) * 0.6
+        && getCoalitionPowerScore(target) <= getNationPowerScore(nation) * 1.2
+        && getTerritorialObstruction(nation, target)) {
+        nation.puppetDemandAt ??= {};
+        const demandedAt = nation.puppetDemandAt[target.id];
+        if (demandedAt === undefined || year - demandedAt > 10) {
+            const demandChance = (nation.aiDoctrine === 'AGGRESSIVE' || nation.isGrandEmpire ? 0.4
+                : (nation.aiDoctrine === 'DIPLOMATIC' ? 0.08 : 0.25))
+                * clamp(1 + personalityOf(nation).expansion * 0.7, 0.3, 1.8);
+            if (Math.random() < demandChance) {
+                nation.puppetDemandAt[target.id] = year;
+                nation.relations[target.id] = clamp((nation.relations[target.id] ?? 0) - 15, -100, 100);
+                target.relations[nation.id] = clamp((target.relations[nation.id] ?? 0) - 15, -100, 100);
+                log(`外交圧力: ${nation.name}は領土の接続を妨げる${target.name}に傀儡化を要求しました。`, "log-war");
+                nation.addHistory(`外交圧力: ${target.name}へ傀儡化を要求`);
+                target.addHistory(`外交圧力: ${nation.name}から傀儡化を要求される`);
+            }
+        } else if (year - demandedAt >= 3) {
+            // 圧倒的格差で不安定な国は、戦争前に屈服することがある（領土は保たれる）。
+            const powerRatio = getNationPowerScore(target) / Math.max(1, getNationPowerScore(nation));
+            const submitChance = powerRatio <= 0.35 && target.stability < 60 ? 0.15 : 0;
+            if (Math.random() < submitChance) {
+                acceptPuppetDemand(nation, target);
+                return;
+            }
+            const warChance = nation.aiDoctrine === 'AGGRESSIVE' || nation.isGrandEmpire ? 0.45 : 0.3;
+            if (!isInTruce(nation, target) && shouldOpenAnotherWar(nation, target) && Math.random() < warChance) {
+                nation.warGoalPuppet ??= {};
+                nation.warGoalPuppet[target.id] = year;
+                log(`外交圧力: 要求に応じない${target.name}に対し、${nation.name}は傀儡化を目的に開戦しました！`, "log-war");
+                declareWar(nation, target);
             }
         }
+    }
+
+
+        return; // 年1件まで
+    }
 }
 
 function chooseNationAITarget(nation) {
@@ -9381,18 +9706,17 @@ function chooseNationAITarget(nation) {
     });
     if (candidates.length === 0) return null;
 
-    // 交戦中の相手は、和平判断・戦争継続判断のため最優先で処理する。
-    const currentEnemy = candidates
-        .filter(other => nation.atWarWith.includes(other.id))
-        .sort((a, b) => getNationPowerScore(b) - getNationPowerScore(a))[0];
-    if (currentEnemy) return currentEnemy;
+    // 外交スロット分離: 和平は evaluatePeacePair が全ペア判定するため、
+    // 通常外交の対象からは交戦相手を外し、戦時でも他国と交渉できるようにする。
+    const peaceCandidates = candidates.filter(other => !nation.atWarWith.includes(other.id));
+    const pool = peaceCandidates.length > 0 ? peaceCandidates : candidates;
 
     const myPower = getNationPowerScore(nation);
     const doctrine = nation.aiDoctrine || 'BALANCED';
     let best = null;
     let bestScore = -Infinity;
 
-    candidates.forEach(other => {
+    pool.forEach(other => {
         const relation = nation.relations[other.id] ?? 0;
         const border = isNeighbor(nation, other);
         const navalReach = nation.tech >= 3 && nation.ships >= 20 && nation.isCoastal() && other.isCoastal();
@@ -9429,6 +9753,11 @@ function chooseNationAITarget(nation) {
         if (doctrine === 'DIPLOMATIC') score += relation > 55 ? 28 : -Math.max(0, -relation) * 0.3;
         if (doctrine === 'AGGRESSIVE') score += border ? 18 : 0;
         if (nation.sysBroad === '民主主義' && other.sysBroad === '民主主義') score -= 20;
+        // 性格: 拡張志向は格下の隣国を、商業志向は友好国を優先する。
+        const pers = personalityOf(nation);
+        if (border && relativeThreat < 0.7) score += pers.expansion * 16;
+        if (relation > 30) score += pers.commerce * 14;
+        score += pers.risk * Math.max(0, -relation) * 0.12;
         if (nation.stability < 40) score -= 35;
 
         // 同点付近だけ揺らし、毎ターン同じ順序に固定されるのを防ぐ。
@@ -9439,6 +9768,35 @@ function chooseNationAITarget(nation) {
         }
     });
     return best;
+}
+
+// 開戦の期待効用。両陣営の連合国力・既存戦争・相手の不安定・
+// 便乗機会（相手が他国と交戦中）・性格・指導者性格で決める。
+// 正なら勝ち目があり、負に大きいほど自滅的。
+function warUtility(nation, target) {
+    const ownCoalition = getCoalitionPowerScore(nation);
+    const targetCoalition = getCoalitionPowerScore(target);
+    let utility = Math.log2(Math.max(0.05, ownCoalition / Math.max(1, targetCoalition))) * 1.15;
+    utility += (55 - target.stability) * 0.012;
+    utility += target.atWarWith.filter(id => id !== nation.id).length * 0.35; // 便乗機会
+    utility -= nation.atWarWith.filter(id => id !== target.id).length * 0.55; // 二正面の負担
+    if (nation.stability < 45) utility -= 0.5;
+    const pers = personalityOf(nation);
+    utility += pers.expansion * 0.45 + pers.military * 0.3 + pers.risk * 0.35 - pers.commerce * 0.2;
+    if (leaderTraitOf(nation)?.ambitionMul) utility += 0.3;
+    if (nation.leaderParanoia) utility += 0.45;
+    if (nation.aiDoctrine === 'AGGRESSIVE') utility += 0.25;
+    if (nation.aiDoctrine === 'DIPLOMATIC') utility -= 0.3;
+    return utility;
+}
+// 関係悪化による開戦確率。決定論ではなく効用で割り引く。
+// 関係-90以下でも、効用が大きく負（自滅）なら確率は低く抑える。
+function relationWarChance(nation, target, relation, warThreshold) {
+    const depth = clamp((warThreshold - relation) / 50, 0, 1.4);
+    const utility = warUtility(nation, target);
+    let chance = 0.06 + depth * 0.5 + utility * 0.22;
+    if (relation < -90 && utility < -1.2) chance = Math.min(chance, 0.05);
+    return clamp(chance, 0.01, 0.92);
 }
 
 function shouldOpenAnotherWar(nation, target) {
@@ -9749,6 +10107,22 @@ function declareWar(n1, n2, isIntervention = false, force = false) {
     // 停戦期間中は攻撃側の宣戦を禁止する（同盟防衛などの介入と強制開戦は除く）。
     if (!force && !isIntervention && isInTruce(n1, n2)) return;
 
+    // 傀儡国の独自宣戦は宗主国の承認制。自治度が高いほど、宗主国と
+    // 関係が良いほど承認されやすく、拒否されれば開戦しない。
+    if (!force && !isIntervention && n1.isPuppet && n1.masterId !== -1 && n1.masterId !== n2.id) {
+        const master = nations.find(m => m.id === n1.masterId);
+        if (master && !master.isDead) {
+            const approvalChance = clamp(0.15 + (n1.puppetAutonomy ?? 30) / 130
+                + ((master.relations[n2.id] ?? 0) < -40 ? 0.25 : 0)
+                - (master.atWarWith.length > 0 ? 0.15 : 0), 0.03, 0.9);
+            if (Math.random() >= approvalChance) {
+                log(`宗主国の制止: ${master.name}は傀儡国${n1.name}の対${n2.name}開戦を承認しませんでした。`, "log-info");
+                n1.puppetDiscontent = clamp((n1.puppetDiscontent ?? 25) + 4, 0, 100);
+                return;
+            }
+        }
+    }
+
     if(n1.atWarWith.includes(n2.id)) return;
     n1.atWarWith.push(n2.id);
     if(!n2.atWarWith.includes(n1.id)) n2.atWarWith.push(n1.id);
@@ -9758,6 +10132,11 @@ function declareWar(n1, n2, isIntervention = false, force = false) {
     n2.warContribution ??= {};
     n1.warStartedAt[n2.id] = year;
     n2.warStartedAt[n1.id] = year;
+    // 戦争スコア用に開戦時点の領土を記録する（占領率の基準）。
+    n1.warStartTiles ??= {};
+    n2.warStartTiles ??= {};
+    n1.warStartTiles[n2.id] = n1.tiles.length;
+    n2.warStartTiles[n1.id] = n2.tiles.length;
     n1.warContribution[n2.id] = 0;
     n2.warContribution[n1.id] = 0;
     worldTension = Math.min(100, worldTension + 5);
@@ -9813,8 +10192,22 @@ function declareWar(n1, n2, isIntervention = false, force = false) {
             if ((ally.isPuppet && ally.masterId === n1.id) || (n1.isPuppet && n1.masterId === ally.id)) return;
             if (ally.isPuppet && n1.isPuppet && ally.masterId === n1.masterId && ally.masterId !== -1) return;
 
-            // 確率で参戦 (高い確率)
-            const interventionChance = activeScenario === 'MEGA_NATIONS' ? 0.4 : 0.9;
+            // 参戦判定: 距離・関係・疲弊・既存戦争で確率が変わる。
+            // 近く、関係が良く、疲弊していない同盟国ほど確実に参戦する。
+            let interventionChance = activeScenario === 'MEGA_NATIONS' ? 0.4 : 0.72;
+            const relToDefender = ally.relations[n2.id] ?? 0;
+            const relToAttacker = ally.relations[n1.id] ?? 0;
+            interventionChance += clamp(relToDefender, -50, 100) * 0.0016;
+            interventionChance -= clamp(relToAttacker, 0, 100) * 0.002;
+            interventionChance -= Math.min(0.3, (ally.aiWarWeariness || 0) * 0.004);
+            interventionChance -= ally.atWarWith.length * 0.12;
+            if (ally.centroid && n2.centroid && width > 0) {
+                const distRatio = Math.hypot(ally.centroid.x - n2.centroid.x,
+                    ally.centroid.y - n2.centroid.y) / width;
+                interventionChance -= clamp(distRatio - 0.25, 0, 0.5) * 0.45;
+            }
+            if (isNeighbor(ally, n1)) interventionChance += 0.1;
+            interventionChance = clamp(interventionChance, 0.08, 0.96);
             if (Math.random() < interventionChance) {
                 let reason = `${n2.name}との同盟に基づき`;
                 if (n2.allianceId !== -1 && n2.allianceId === ally.allianceId) {
@@ -9865,6 +10258,8 @@ function concludePeace(n1, n2, type) {
     if (n2.warStartedAt) delete n2.warStartedAt[n1.id];
     if (n1.warContribution) delete n1.warContribution[n2.id];
     if (n2.warContribution) delete n2.warContribution[n1.id];
+    if (n1.warStartTiles) delete n1.warStartTiles[n2.id];
+    if (n2.warStartTiles) delete n2.warStartTiles[n1.id];
     recordTruce(n1, n2, peaceTermsFor(type).truceYears);
     // 全ての講和で関係値を型ごとの下限まで戻し、停戦明けの即時再宣戦を防ぐ。
     applyPeaceRelations(n1, n2, type);
@@ -10166,6 +10561,8 @@ function concludePeace(n1, n2, type) {
                 loser.isPuppet = true;
                 loser.masterId = winner.id;
                 loser.puppetSince = year;
+        loser.puppetAutonomy = 15;
+        loser.puppetDiscontent = 40;
                 loser.updateName();
                 loser.stability = 50;
                 winner.relations[loser.id] = 100;
@@ -10219,6 +10616,8 @@ function concludePeace(n1, n2, type) {
                     newPuppet.isPuppet = true;
                     newPuppet.masterId = winner.id;
                     newPuppet.puppetSince = year;
+        newPuppet.puppetAutonomy = 15;
+        newPuppet.puppetDiscontent = 40;
                     newPuppet.stability = 70;
                     
                     // タイルと都市の割り当て
@@ -10253,6 +10652,8 @@ function concludePeace(n1, n2, type) {
                 loser.isPuppet = true;
                 loser.masterId = winner.id;
                 loser.puppetSince = year;
+        loser.puppetAutonomy = 15;
+        loser.puppetDiscontent = 40;
                 loser.updateName();
                 loser.stability = 50;
                 winner.relations[loser.id] = 100;
@@ -10266,6 +10667,8 @@ function concludePeace(n1, n2, type) {
             loser.isPuppet = true;
             loser.masterId = winner.id;
             loser.puppetSince = year;
+        loser.puppetAutonomy = 15;
+        loser.puppetDiscontent = 40;
             loser.updateName();
             loser.stability = 50;
             winner.relations[loser.id] = 100;
@@ -10510,6 +10913,8 @@ function resolveSinglePeaceConference(initialWinner, defeated, type) {
         defeated.isPuppet = true;
         defeated.masterId = master.id;
         defeated.puppetSince = year;
+        defeated.puppetAutonomy = 15;
+        defeated.puppetDiscontent = 40;
         defeated.stability = 50;
         master.relations[defeated.id] = 100;
         defeated.relations[master.id] = 100;
@@ -11790,6 +12195,16 @@ function sanitizeLoadedNation(n, mapLength) {
     n.aiDoctrine = toSafeString(n.aiDoctrine, 'BALANCED', 50);
     n.leaderTrait = LEADER_TRAITS[n.leaderTrait] ? n.leaderTrait : null;
     n.leaderParanoia = n.leaderParanoia === true;
+    n.personality = normalizePersonality(
+        (n.personality && typeof n.personality === 'object' && !Array.isArray(n.personality))
+            ? n.personality : null, n);
+    n.budgetAllocation = normalizeBudgetAllocation(
+        (n.budgetAllocation && typeof n.budgetAllocation === 'object' && !Array.isArray(n.budgetAllocation))
+            ? n.budgetAllocation : null);
+    n.budgetReviewYear = toFiniteNumber(n.budgetReviewYear, 0);
+    n.researchPoints = Math.max(0, toFiniteNumber(n.researchPoints, 0));
+    n.puppetAutonomy = clamp(toFiniteNumber(n.puppetAutonomy, 30), 0, 100);
+    n.puppetDiscontent = clamp(toFiniteNumber(n.puppetDiscontent, 25), 0, 100);
     // 政治状態（旧セーブに無ければ政体から補完。未知の詳細政体は
     // 大枠の代表政体へ写像し、革命政府・臨時政府はそのまま残す）
     if (!REGIME_PROFILES[n.sysDetailed]) {
@@ -11890,6 +12305,7 @@ function sanitizeLoadedNation(n, mapLength) {
     n.truces = normalizeNumberRecord(n.truces);
     n.puppetDemandAt = normalizeNumberRecord(n.puppetDemandAt);
     n.warGoalPuppet = normalizeNumberRecord(n.warGoalPuppet);
+    n.warStartTiles = normalizeNumberRecord(n.warStartTiles);
     n.atWarWith = normalizeIdArray(n.atWarWith);
     n.allies = normalizeIdArray(n.allies);
     n.organizationIds = normalizeIdArray(n.organizationIds);
