@@ -662,16 +662,30 @@ let selectedNationId = -1;
 let continentMap = [];
 let mapDirty = true;
 let renderRevision = 0; // 描画スキップ判定用。表示に影響する変更で増やす
-// 陸地タイル数のキャッシュ。地形は編集・生成・ロードでしか変わらないので、
-// 毎年・判定のたびに全タイルを数え直さない（mapDirtyで無効化）。
+// 地形の世代番号。地形そのものが変わるのは編集・生成・ロードだけなので、
+// そのときだけ増やし、大陸判定・本土島・陸地タイル数のキャッシュを無効化する。
+// 所有権や同盟の変化（mapDirty）では地形は変わらないため、再計算しない。
+let terrainRevision = 0;
+let continentTerrainRevision = -1;
+let homeIslandCache = new Map();
+let homeIslandCacheRevision = -1;
+function invalidateTerrainCaches() {
+    terrainRevision++;
+    homeIslandCache.clear();
+    homeIslandCacheRevision = terrainRevision;
+}
+// 陸地タイル数のキャッシュ。地形世代が変わったときだけ数え直す。
 let landTileCountCache = -1;
 let landTileCountGrid = null;
+let landTileCountRevision = -1;
 function getLandTileCount() {
-    if (landTileCountCache < 0 || mapDirty || landTileCountGrid !== grid) {
+    if (landTileCountCache < 0 || landTileCountRevision !== terrainRevision
+            || landTileCountGrid !== grid) {
         let count = 0;
         for (let i = 0; i < grid.length; i++) if (grid[i] !== 0) count++;
         landTileCountCache = count;
         landTileCountGrid = grid;
+        landTileCountRevision = terrainRevision;
     }
     return landTileCountCache;
 }
@@ -1132,6 +1146,8 @@ function getFixedProperName(excludeId = -1, tileIdx = null, preferredName = null
 }
 
 let alliances = [];
+// 同盟判定用スナップショット（年1回）。下の getAllianceSnapshot 参照。
+let allianceSnapshot = null;
 let allianceIdCounter = 0;
 let organizations = [];
 let orgIdCounter = 0;
@@ -1942,36 +1958,58 @@ function findUnclaimedLandAcrossSea(startIdx, maxDist) {
 }
 
 function updateContinents() {
+    // 大陸判定は地形だけで決まる。地形世代が同じなら再計算しない
+    // （宣戦・講和・傀儡化などで mapDirty が立ってもここは素通りする）。
+    if (continentTerrainRevision === terrainRevision
+            && continentMap.length === width * height) return;
     continentMap = new Array(width * height).fill(-1);
     let currentContinentId = 0;
-    
+
     for (let i = 0; i < width * height; i++) {
         // Skip water or already visited
         if (grid[i] === 0 || continentMap[i] !== -1) continue;
-        
-        // Start BFS
-        let queue = [i];
+
+        // Start BFS（queue.shift() は要素数に比例するためインデックスで進める）
+        const queue = [i];
         continentMap[i] = currentContinentId;
-        
-        while(queue.length > 0) {
-            let curr = queue.shift();
-            let cx = curr % width;
-            let cy = Math.floor(curr / width);
-            
-            [[0,1],[0,-1],[1,0],[-1,0]].forEach(([dx, dy]) => {
-                let nx = cx + dx;
-                let ny = cy + dy;
-                if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
-                    let nIdx = ny * width + nx;
-                    if (grid[nIdx] !== 0 && continentMap[nIdx] === -1) {
-                        continentMap[nIdx] = currentContinentId;
-                        queue.push(nIdx);
-                    }
+
+        for (let head = 0; head < queue.length; head++) {
+            const curr = queue[head];
+            const cx = curr % width;
+            const cy = Math.floor(curr / width);
+
+            if (cy + 1 < height) {
+                const nIdx = curr + width;
+                if (grid[nIdx] !== 0 && continentMap[nIdx] === -1) {
+                    continentMap[nIdx] = currentContinentId;
+                    queue.push(nIdx);
                 }
-            });
+            }
+            if (cy > 0) {
+                const nIdx = curr - width;
+                if (grid[nIdx] !== 0 && continentMap[nIdx] === -1) {
+                    continentMap[nIdx] = currentContinentId;
+                    queue.push(nIdx);
+                }
+            }
+            if (cx + 1 < width) {
+                const nIdx = curr + 1;
+                if (grid[nIdx] !== 0 && continentMap[nIdx] === -1) {
+                    continentMap[nIdx] = currentContinentId;
+                    queue.push(nIdx);
+                }
+            }
+            if (cx > 0) {
+                const nIdx = curr - 1;
+                if (grid[nIdx] !== 0 && continentMap[nIdx] === -1) {
+                    continentMap[nIdx] = currentContinentId;
+                    queue.push(nIdx);
+                }
+            }
         }
         currentContinentId++;
     }
+    continentTerrainRevision = terrainRevision;
 }
 
 /**
@@ -2019,6 +2057,8 @@ function initGrid(size) {
     militaryGrid = new Array(width * height).fill(0);
     ownerGrid = new Array(width * height).fill(-1);
     continentMap = new Array(width * height).fill(-1);
+    invalidateTerrainCaches();
+    allianceSnapshot = null;
     nations = [];
     alliances = [];
     allianceIdCounter = 0;
@@ -3543,6 +3583,7 @@ function applyTileChange(idx, targetType) {
     if (oldType === targetType) return;
 
     grid[idx] = targetType;
+    invalidateTerrainCaches();
     mapDirty = true;
     renderRevision++;
 
@@ -3615,6 +3656,8 @@ function generateWorld() {
 
     // 1. 地形・気候生成 (山と川を含む)
     generateTerrainFeatures();
+    invalidateTerrainCaches();
+    allianceSnapshot = null;
 
     // 2. 国家生成
     spawnNations();
@@ -3995,6 +4038,13 @@ class City {
 /**
  * 国家クラス
  */
+// 島国判定のキャッシュ。判定は自国タイル全走査＋Set確保を伴い、
+// 国力計算（getMilitaryPower/getNavalPower）のたびに呼ばれていた。
+// 年内は領土が変わっても判定を固定し（年1回判定）、地形編集・生成・
+// ロードで地形世代が変わったときだけ再判定する。WeakMap なので
+// セーブデータには混ざらない。
+const islandNationCache = new WeakMap();
+
 class Nation {
     constructor(id, x, y) {
         this.id = (id !== undefined) ? id : nationIdCounter++;
@@ -4473,6 +4523,17 @@ class Nation {
     }
 
     isIslandNation() {
+        const cached = islandNationCache.get(this);
+        if (cached && cached.year === year
+                && cached.terrainRevision === terrainRevision) {
+            return cached.value;
+        }
+        const value = this.computeIslandNation();
+        islandNationCache.set(this, { year, terrainRevision, value });
+        return value;
+    }
+
+    computeIslandNation() {
         if (this.tiles.length < 3) return false;
         const landCount = getLandTileCount();
         if (this.tiles.length > Math.max(80, landCount * 0.22)) return false;
@@ -4537,11 +4598,27 @@ function getLandComponentFromTile(startTile) {
 function getHomeIslandTiles(home) {
     if (!home) return new Set();
     const start = home.cities.length > 0 ? home.cities[0].tileIdx : home.tiles[0];
+    // 結果は開始タイル（首都）と地形だけで決まるため、首都タイルを
+    // キーにキャッシュする。地形編集・生成・ロードで無効化される。
+    // 戻り値の Set は呼び出し側で変更されない前提で共有する。
+    if (homeIslandCacheRevision !== terrainRevision) {
+        homeIslandCache.clear();
+        homeIslandCacheRevision = terrainRevision;
+    }
+    if (start !== undefined && homeIslandCache.has(start)) {
+        return homeIslandCache.get(start);
+    }
+    const result = computeHomeIslandTiles(start);
+    if (start !== undefined) homeIslandCache.set(start, result);
+    return result;
+}
+
+function computeHomeIslandTiles(start) {
     const component = getLandComponentFromTile(start);
     if (component.size === 0) return component;
 
     // 所有権ではなく地形で判定する。外国に占領されても本島判定を失わない。
-    const totalLand = grid.reduce((count, terrain) => count + (terrain !== 0 ? 1 : 0), 0);
+    const totalLand = getLandTileCount();
     if (component.size > Math.max(300, totalLand * 0.35)) return new Set();
 
     let boundary = 0;
@@ -9756,23 +9833,93 @@ function leaveAllianceBlock(nation, reason = '') {
     cleanupAlliances();
 }
 
-// 支配的ブロック（領土比率最大の同盟）。対覇権バランシングの名指し対象。
-function getDominantBloc() {
-    const living = nations.filter(n => !n.isDead);
-    const totalTiles = living.reduce((sum, n) => sum + n.tiles.length, 0);
-    if (totalTiles === 0) return null;
-    let best = null;
-    alliances.forEach(alliance => {
-        const members = alliance.members
-            .map(id => nations.find(n => n.id === id))
-            .filter(m => m && !m.isDead);
-        if (members.length < 2) return;
-        const tiles = members.reduce((sum, m) => sum + m.tiles.length, 0);
-        const power = members.reduce((sum, m) => sum + getNationPowerScore(m), 0);
-        const ratio = tiles / totalTiles;
-        if (!best || ratio > best.ratio) best = { alliance, members, tiles, power, ratio };
+// 同盟結成判定用の年次スナップショット。
+// 旧仕様は tryFormAlliance が全国について毎年呼ばれ、そのたびに
+// 同盟国力合計・支配的ブロック・候補ごとの第三勢力脅威（全国再走査）を
+// 計算し直していたため、国家数に対して三重ループになっていた。
+// 国力・同盟国力・支配的ブロックはその年の最初の同盟判定時点で
+// 1回だけ事前計算し、脅威は国力降順リストの上位から除外条件に
+// 当たらない最初の1件を見るだけで求める。
+// 年の途中で同盟が結成・解消されたり国力が変わっても、脅威評価は
+// スナップショット時点の値で判定する（外交フェーズ開始時点の割り切り）。
+// 結成可否そのもの（同盟国・交戦・所属ブロック等の資格チェック）は
+// 従来通り最新の状態で判定するため、無効な同盟が結ばれることはない。
+// 結成のたびに無効化する案は、同盟変更箇所が国際機構など多岐に
+// 散らばっていて漏れの危険があるため採らなかった。
+// ロード・初期化・世界生成では allianceSnapshot = null で捨てる。
+function getAllianceSnapshot() {
+    if (allianceSnapshot && allianceSnapshot.year === year
+            && allianceSnapshot.nationsRef === nations
+            && allianceSnapshot.alliancesRef === alliances) {
+        return allianceSnapshot;
+    }
+    const powerById = new Map();
+    const nationById = new Map();
+    let totalTiles = 0;
+    nations.forEach(n => {
+        nationById.set(n.id, n);
+        if (!n.isDead) {
+            powerById.set(n.id, getNationPowerScore(n));
+            totalTiles += n.tiles.length;
+        }
     });
-    return best;
+    const sortedPowers = [...powerById.entries()]
+        .map(([id, power]) => ({
+            nation: nationById.get(id),
+            id,
+            power,
+            allianceId: nationById.get(id).allianceId
+        }))
+        .sort((a, b) => b.power - a.power);
+    const alliancePower = new Map();
+    const allianceMembers = new Map();
+    const allianceSize = new Map();
+    let dominant = null;
+    alliances.forEach(alliance => {
+        let power = 0;
+        let tiles = 0;
+        const members = [];
+        alliance.members.forEach(memberId => {
+            const member = nationById.get(memberId);
+            if (member && !member.isDead) {
+                members.push(member);
+                power += powerById.get(memberId) ?? 0;
+                tiles += member.tiles.length;
+            }
+        });
+        alliancePower.set(alliance.id, power);
+        allianceMembers.set(alliance.id, members);
+        allianceSize.set(alliance.id, alliance.members.length);
+        // 支配的ブロック（領土比率最大の同盟）。対覇権バランシングの名指し対象。
+        if (totalTiles > 0 && members.length >= 2) {
+            const ratio = tiles / totalTiles;
+            if (!dominant || ratio > dominant.ratio) {
+                dominant = { alliance, members, tiles, power, ratio };
+            }
+        }
+    });
+    const sortedAlliancePowers = [...alliancePower.entries()]
+        .map(([allianceId, power]) => ({ allianceId, power }))
+        .sort((a, b) => b.power - a.power);
+    allianceSnapshot = {
+        year,
+        nationsRef: nations,
+        alliancesRef: alliances,
+        powerById,
+        nationById,
+        sortedPowers,
+        alliancePower,
+        sortedAlliancePowers,
+        allianceMembers,
+        allianceSize,
+        dominant
+    };
+    return allianceSnapshot;
+}
+
+// 支配的ブロック（領土比率最大の同盟）。年次スナップショットの値を返す。
+function getDominantBloc() {
+    return getAllianceSnapshot().dominant;
 }
 
 function maintainAlliances(nation) {
@@ -9804,28 +9951,32 @@ function maintainAlliances(nation) {
 // 宗教/体制の近さ・技術時代で下がり、停戦中や孤立主義では上がる。
 function tryFormAlliance(nation) {
     if (!nation || nation.isDead || nation.isPuppet) return;
-    const ownPower = getNationPowerScore(nation);
-    const ownCoalition = getCoalitionPowerScore(nation);
-
-    // 第三勢力の脅威: 自分・候補以外の最大の単独国／同盟ブロック国力。
-    const alliancePower = new Map();
-    alliances.forEach(alliance => {
-        let total = 0;
-        alliance.members.forEach(memberId => {
-            const member = nations.find(other => other.id === memberId);
-            if (member && !member.isDead) total += getNationPowerScore(member);
-        });
-        alliancePower.set(alliance.id, total);
+    // 国力・同盟国力・支配的ブロックは年次スナップショットから取る。
+    // スナップショット後に生まれた国だけ、その場で国力を計算する。
+    const snapshot = getAllianceSnapshot();
+    const powerOf = (target) => snapshot.powerById.get(target.id)
+        ?? getNationPowerScore(target);
+    const ownPower = powerOf(nation);
+    const coalitionIds = new Set([nation.id, ...(nation.allies || [])]);
+    (snapshot.allianceMembers.get(nation.allianceId) || [])
+        .forEach(member => coalitionIds.add(member.id));
+    let ownCoalition = 0;
+    coalitionIds.forEach(id => {
+        const member = snapshot.nationById.get(id)
+            || nations.find(other => other.id === id);
+        if (member && !member.isDead) ownCoalition += powerOf(member);
     });
+    const allianceSizeOf = (allianceId) => snapshot.allianceSize.get(allianceId)
+        ?? (alliances.find(a => a.id === allianceId)?.members.length ?? 1);
     const ownAllianceSize = nation.allianceId !== -1
-        ? (alliances.find(a => a.id === nation.allianceId)?.members.length ?? 1) : 0;
+        ? allianceSizeOf(nation.allianceId) : 0;
 
     let best = null;
     let bestScore = -Infinity;
     let bestChance = 0;
     let bestAntiHegemon = false;
     // 対覇権バランシング: 領土比率30%超の支配的ブロックを脅威として名指しする。
-    const dominant = getDominantBloc();
+    const dominant = snapshot.dominant;
     const antiHegemonActive = dominant && dominant.ratio >= 0.3
         && nation.allianceId !== dominant.alliance.id;
 
@@ -9844,20 +9995,29 @@ function tryFormAlliance(nation) {
         const sharedEnemy = getSharedEnemy(nation, candidate);
         const sameReligion = !!nation.religion && nation.religion === candidate.religion;
         const sameSystem = !!nation.sysBroad && nation.sysBroad === candidate.sysBroad;
-        const candidatePower = getNationPowerScore(candidate);
+        const candidatePower = powerOf(candidate);
 
+        // 第三勢力の脅威: 自分・候補以外の最大の単独国／同盟ブロック国力。
+        // 国力降順リストなので、除外条件に当たらない最初の1件が最大値。
         let threat = 0;
-        nations.forEach(other => {
-            if (!other || other.isDead || other.id === nation.id || other.id === candidate.id) return;
-            if (nation.allies.includes(other.id) || candidate.allies.includes(other.id)) return;
-            if (other.allianceId !== -1
-                && (other.allianceId === nation.allianceId || other.allianceId === candidate.allianceId)) return;
-            threat = Math.max(threat, getNationPowerScore(other));
-        });
-        alliancePower.forEach((power, allianceId) => {
-            if (allianceId === nation.allianceId || allianceId === candidate.allianceId) return;
-            threat = Math.max(threat, power);
-        });
+        for (const entry of snapshot.sortedPowers) {
+            if (entry.id === nation.id || entry.id === candidate.id) continue;
+            if (entry.nation.isDead) continue;
+            if (nation.allies.includes(entry.id)
+                || candidate.allies.includes(entry.id)) continue;
+            if (entry.allianceId !== -1
+                && (entry.allianceId === nation.allianceId
+                    || entry.allianceId === candidate.allianceId)) continue;
+            threat = entry.power;
+            break;
+        }
+        for (const entry of snapshot.sortedAlliancePowers) {
+            if (entry.power <= threat) break;
+            if (entry.allianceId === nation.allianceId
+                || entry.allianceId === candidate.allianceId) continue;
+            threat = entry.power;
+            break;
+        }
         const threatRatio = threat / Math.max(1, ownCoalition);
 
         // 関係値の閾値。外交的ドクトリンは低く、好戦的・大帝国は高い。
@@ -9903,7 +10063,7 @@ function tryFormAlliance(nation) {
         // 全国を吸い込むのを防ぐため規模が大きいほど確率を落とす。
         const joiningSize = Math.max(ownAllianceSize,
             candidate.allianceId !== -1
-                ? (alliances.find(a => a.id === candidate.allianceId)?.members.length ?? 1) : 0);
+                ? allianceSizeOf(candidate.allianceId) : 0);
         if (antiHegemon) chance += 0.10;
         if (joiningSize > 0) chance += 0.03;
         if (joiningSize >= 12) chance *= 0.15;
@@ -13061,6 +13221,8 @@ function loadGame(file) {
             });
             nations.forEach(n => n.updateCentroid());
 
+            invalidateTerrainCaches();
+            allianceSnapshot = null;
             updateContinents();
 
             // Update UI
