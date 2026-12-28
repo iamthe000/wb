@@ -201,10 +201,42 @@
 
     <section class="panel">
       <h2>6. プリセット</h2>
-      <button id="btn-preset-ww1" type="button">WW1前夜（1914年）マップを読み込む</button>
-      <p class="note">同盟国・中央同盟などの配置、植民地、人口・軍隊の目安入り。
+      <label>WW1前夜ヨーロッパのマップサイズ
+        <select id="preset-ww1-size">
+          <option value="64">小 (64x64)</option>
+          <option value="128">中 (128x128)</option>
+          <option value="256" selected>大 (256x256)</option>
+        </select>
+      </label>
+      <button id="btn-preset-ww1" type="button">WW1前夜（1914年・ヨーロッパ）マップを読み込む</button>
+      <p class="note">ヨーロッパだけの1914年マップです。三国協商・三国同盟、人口・軍隊の目安入り。
         そのまま書き出すことも、編集してから書き出すこともできます。
-        完成ファイルは <a href="ww1-1914.terl" download>ww1-1914.terl</a> にもあります。</p>
+        完成ファイルは大 <a href="ww1-1914.terl" download>ww1-1914.terl</a> /
+        中 <a href="ww1-1914-europe-128.terl" download>ww1-1914-europe-128.terl</a> /
+        小 <a href="ww1-1914-europe-64.terl" download>ww1-1914-europe-64.terl</a> にもあります。</p>
+      <label>地図地形テンプレート
+        <select id="template-id">
+          <option value="world" selected>世界地図</option>
+          <option value="europe">ヨーロッパ</option>
+          <option value="asia">アジア</option>
+          <option value="east-asia">東アジア</option>
+          <option value="middle-east">中東</option>
+          <option value="north-america">北アメリカ</option>
+          <option value="south-america">南アメリカ</option>
+          <option value="africa">アフリカ</option>
+          <option value="oceania">オセアニア</option>
+        </select>
+      </label>
+      <label>テンプレートのマップサイズ
+        <select id="template-size">
+          <option value="64">小 (64x64)</option>
+          <option value="128" selected>中 (128x128)</option>
+          <option value="256">大 (256x256)</option>
+        </select>
+      </label>
+      <button id="btn-template" type="button">地形テンプレートを読み込む</button>
+      <p class="note">現実の海岸線・山脈・主要河川・気候だけの地形です。国は置かれていないので、
+        国配置だけすれば時代マップが作れます。</p>
     </section>
 
     <section class="panel">
