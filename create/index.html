@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TERL ワールドクリエイト</title>
+<link rel="stylesheet" href="src/style.css">
+</head>
+<body>
+<div id="container">
+  <aside id="sidebar">
+    <h1><span class="accent">⚡</span> TERL ワールドクリエイト</h1>
+    <p class="note">地形と国を自分で配置して、0年地点から読み込める
+      <code>.terl</code> ファイルを作るジェネレーターです。
+      作ったファイルは <a href="../">TERL本体</a> の「ロード (.terl)」で開けます。</p>
+
+    <section class="panel">
+      <h2>1. 世界設定</h2>
+      <label>マップサイズ
+        <select id="world-size">
+          <option value="64">小 (64x64)</option>
+          <option value="128" selected>中 (128x128)</option>
+          <option value="256">大 (256x256)</option>
+        </select>
+      </label>
+      <label>開始年 <input type="number" id="world-year" value="0" step="1"></label>
+      <label>シナリオ
+        <select id="world-scenario">
+          <option value="BLITZKRIEG" selected>電撃戦</option>
+          <option value="QUIET_SPARKS">静かなる火花</option>
+          <option value="GRACEFUL_US">優雅なる合衆国</option>
+          <option value="TOTALLER_KRIEG">徹底抗戦</option>
+          <option value="MEGA_NATIONS">大規模国家モード</option>
+        </select>
+      </label>
+      <label>世界の緊張度 (0-100) <input type="number" id="world-tension" value="0" min="0" max="100"></label>
+      <label class="check"><input type="checkbox" id="world-democracy"> 民主主義が目覚めている</label>
+      <label class="check"><input type="checkbox" id="world-socialism"> 社会主義が芽生えている</label>
+      <div class="row">
+        <button id="btn-random-world" type="button">ランダム大陸を生成</button>
+        <button id="btn-clear-world" type="button">海だけにする</button>
+      </div>
+      <label>海面比 <span id="sea-level-label">0.62</span>
+        <input type="range" id="sea-level" min="0.45" max="0.8" step="0.01" value="0.62">
+      </label>
+    </section>
+
+    <section class="panel">
+      <h2>2. ツール</h2>
+      <div class="tools" id="tools">
+        <button type="button" data-tool="pick">国を選ぶ</button>
+        <button type="button" data-tool="pan">移動</button>
+        <button type="button" data-tool="terrain" class="is-active">地形を塗る</button>
+        <button type="button" data-tool="elevation">標高</button>
+        <button type="button" data-tool="climate">気候を塗る</button>
+        <button type="button" data-tool="addNation">国を置く</button>
+        <button type="button" data-tool="territory">領土を塗る</button>
+        <button type="button" data-tool="eraseTerritory">領土を消す</button>
+        <button type="button" data-tool="capital">首都を置く</button>
+        <button type="button" data-tool="city">都市を置く</button>
+        <button type="button" data-tool="deleteCity">都市を消す</button>
+      </div>
+      <label>地形ブラシ
+        <select id="brush-terrain">
+          <option value="1" selected>陸地</option>
+          <option value="0">海</option>
+          <option value="2">山脈</option>
+          <option value="3">川</option>
+          <option value="4">大河</option>
+        </select>
+      </label>
+      <label>気候ブラシ
+        <select id="brush-climate">
+          <option value="1">熱帯</option>
+          <option value="2">乾燥帯</option>
+          <option value="3" selected>温帯</option>
+          <option value="4">寒帯</option>
+          <option value="5">極地</option>
+          <option value="6">高山</option>
+        </select>
+      </label>
+      <label>標高ブラシ
+        <select id="brush-elevation">
+          <option value="raise" selected>上げる</option>
+          <option value="lower">下げる</option>
+          <option value="set">値にそろえる</option>
+        </select>
+      </label>
+      <label>標高の値 <span id="elevation-label">0.50</span>
+        <input type="range" id="brush-elevation-value" min="0" max="1" step="0.01" value="0.5">
+      </label>
+      <label>ブラシ半径 <span id="brush-size-label">2</span>
+        <input type="range" id="brush-size" min="0" max="16" step="1" value="2">
+      </label>
+      <label class="check"><input type="checkbox" id="brush-fill"> 塗りつぶし（地形・領土）</label>
+      <p class="note">左ドラッグで描画、右ドラッグで消去（地形は海、領土は無主地）。
+        ホイールで拡大縮小。表示モードは地図の上でも切り替えられます。</p>
+      <div class="row">
+        <button id="btn-auto-terrain" type="button">山・川・気候を自動生成</button>
+        <button id="btn-auto-climate" type="button">気候だけ自動生成</button>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>3. 国</h2>
+      <div class="row">
+        <button id="btn-add-nation" type="button">＋ 国を追加</button>
+        <button id="btn-delete-nation" type="button">選択国を削除</button>
+      </div>
+      <div class="row">
+        <button id="btn-auto-nations" type="button">首都から領土を自動分割</button>
+        <button id="btn-auto-stats" type="button">数値を領土から自動設定</button>
+      </div>
+      <div class="row">
+        <button id="btn-auto-cities" type="button">都市を自動配置</button>
+        <button id="btn-clear-territory" type="button">領土を全部消す</button>
+      </div>
+      <ul id="nation-list"></ul>
+    </section>
+
+    <section class="panel" id="nation-editor">
+      <h2>4. 選択中の国</h2>
+      <p class="note" id="nation-empty">国が選択されていません。「国を置く」ツールで陸地をクリックするか、上の「＋ 国を追加」を押してください。</p>
+      <div id="nation-fields" hidden>
+        <label>基本名 <input type="text" id="n-baseName" maxlength="60"></label>
+        <label>正式名 <input type="text" id="n-name" maxlength="80"></label>
+        <label class="check"><input type="checkbox" id="n-name-auto" checked> 正式名を政体から自動で付ける</label>
+        <label>色 <input type="color" id="n-color" value="#888888"></label>
+        <label>指導者 <input type="text" id="n-leader" maxlength="60"></label>
+        <label>宗教 <input type="text" id="n-religion" maxlength="60" list="religion-list"></label>
+        <datalist id="religion-list">
+          <option value="太陽神教"></option><option value="海霊信仰"></option>
+          <option value="機械崇拝"></option><option value="自然の秩序"></option>
+          <option value="混沌"></option><option value="虚無"></option>
+        </datalist>
+        <label>文化
+          <select id="n-cultureType">
+            <option value="ALPHABET">アルファベット系</option>
+            <option value="KANJI">漢字系</option>
+          </select>
+        </label>
+        <label>政体（大枠） <select id="n-sysBroad"></select></label>
+        <label>政体（詳細） <select id="n-sysDetailed"></select></label>
+        <label>主権者 <select id="n-sovereign"></select></label>
+        <label>国家構造 <select id="n-stateStruct"></select></label>
+        <label>経済思想 <select id="n-ecoIdeology"></select></label>
+        <div class="grid2">
+          <label>人口 <input type="number" id="n-pop" min="0" step="100"></label>
+          <label>GDP <input type="number" id="n-gdp" min="0" step="10"></label>
+          <label>産業 <input type="number" id="n-industry" min="0" step="1"></label>
+          <label>技術
+            <select id="n-tech">
+              <option value="0">原始的</option><option value="1">農耕社会</option>
+              <option value="2">工業化</option><option value="3">現代的</option>
+              <option value="4">未来的</option>
+            </select>
+          </label>
+          <label>安定度 <input type="number" id="n-stability" min="0" max="100"></label>
+          <label>統治力 <input type="number" id="n-governance" min="0" max="100"></label>
+          <label>兵士 <input type="number" id="n-soldiers" min="0" step="100"></label>
+          <label>兵の質 <input type="number" id="n-soldierQuality" min="0" step="0.1"></label>
+          <label>装備の質 <input type="number" id="n-equipQuality" min="0" step="0.1"></label>
+          <label>戦車 <input type="number" id="n-tanks" min="0" step="1"></label>
+          <label>艦船 <input type="number" id="n-ships" min="0" step="1"></label>
+          <label>外交方針
+            <select id="n-aiDoctrine">
+              <option value="BALANCED">均衡</option>
+              <option value="AGGRESSIVE">攻撃的</option>
+              <option value="DIPLOMATIC">外交的</option>
+            </select>
+          </label>
+        </div>
+        <label>傀儡の宗主国 <select id="n-masterId"></select></label>
+        <label>所属同盟 <select id="n-allianceId"></select></label>
+        <label class="check"><input type="checkbox" id="n-isIsolationist"> 孤立主義</label>
+        <label class="check"><input type="checkbox" id="n-isGrandEmpire"> 大帝国（強力な補正）</label>
+        <p class="note" id="n-territory-info"></p>
+        <h3>他国との関係</h3>
+        <label>相手国 <select id="rel-target"></select></label>
+        <label>関係値 (-100〜100) <input type="number" id="rel-value" min="-100" max="100" value="0"></label>
+        <label class="check"><input type="checkbox" id="rel-war"> 交戦中にする</label>
+        <button id="btn-apply-relation" type="button">関係を適用（両方向）</button>
+        <ul id="relation-list" class="small-list"></ul>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>5. 同盟</h2>
+      <div class="row">
+        <button id="btn-add-alliance" type="button">＋ 同盟を追加</button>
+        <button id="btn-delete-alliance" type="button">選択同盟を削除</button>
+      </div>
+      <ul id="alliance-list"></ul>
+      <div id="alliance-fields" hidden>
+        <label>同盟名 <input type="text" id="a-name" maxlength="80"></label>
+        <label>色 <input type="color" id="a-color" value="#888888"></label>
+        <label>盟主 <select id="a-leaderId"></select></label>
+        <p class="note">加盟国は各国の「所属同盟」で選びます。</p>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>6. プリセット</h2>
+      <button id="btn-preset-ww1" type="button">WW1前夜（1914年）マップを読み込む</button>
+      <p class="note">同盟国・中央同盟などの配置、植民地、人口・軍隊の目安入り。
+        そのまま書き出すことも、編集してから書き出すこともできます。
+        完成ファイルは <a href="ww1-1914.terl" download>ww1-1914.terl</a> にもあります。</p>
+    </section>
+
+    <section class="panel">
+      <h2>7. 書き出し・読み込み</h2>
+      <label>ファイル名 <input type="text" id="export-name" value="terl_create_Y0"></label>
+      <button id="btn-export" type="button" class="primary">.terl を書き出す</button>
+      <label class="file-label">既存の .terl を編集する
+        <input type="file" id="import-file" accept=".terl,application/json">
+      </label>
+      <div id="validation"></div>
+    </section>
+  </aside>
+
+  <main id="map-area">
+    <div id="top-bar">
+      <div class="view-modes" id="view-modes">
+        <button type="button" data-view="political" class="is-active">政治</button>
+        <button type="button" data-view="terrain">地形</button>
+        <button type="button" data-view="climate">気候</button>
+        <button type="button" data-view="elevation">標高</button>
+      </div>
+      <span id="map-info"></span>
+      <span id="cursor-info"></span>
+    </div>
+    <div id="canvas-wrap">
+      <canvas id="map"></canvas>
+    </div>
+  </main>
+</div>
+<script src="src/script.js"></script>
+</body>
+</html>

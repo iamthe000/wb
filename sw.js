@@ -1,6 +1,6 @@
 // Bump the version suffix whenever the cached files change,
 // so old caches are dropped on activate.
-var CACHE_NAME = 'terl-v26';
+var CACHE_NAME = 'terl-v27';
 // Relative to this service worker's scope, so it works both at
 // https://iamthe000.github.io/wb/ and anywhere else.
 var urlsToCache = [
@@ -10,7 +10,11 @@ var urlsToCache = [
     './src/style.css',
     './game-worker.js',
     './manifest.json',
-    './icon192x192.png'
+    './icon192x192.png',
+    './create/',
+    './create/index.html',
+    './create/src/script.js',
+    './create/src/style.css'
 ];
 
 self.addEventListener('install', function(event) {
