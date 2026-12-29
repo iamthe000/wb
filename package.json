@@ -1,0 +1,1 @@
+{"description":"TERL - テリル 世界シミュレーター","name":"wb-terl","private":true,"scripts":{"test":"node --test test/smoke.test.js"}}

@@ -5414,250 +5414,6 @@ function loop() {
     }
 }
 
-function getOperationName(attacker, defender) {
-    const operationPrefixesJP = ["「旭日」", "「蒼天」", "「鳳凰」", "「鉄槌」", "「暁」", "「神風」", "「雷撃」", "「疾風」", "「怒濤」", "「金剛」"];
-    const operationSuffixesJP = ["制圧作戦", "侵攻作戦", "突破計画", "掃討作戦", "電撃作戦", "奪還計画"];
-    
-    const operationPrefixesEN = ["Op. ", "Plan ", "Project ", "Task Force "];
-    const operationSuffixesEN = ["Overlord", "Barbarossa", "Downfall", "Eclipse", "Vanguard", "Ironclad", "Chariot", "Cobra", "Avalanche"];
-    
-    // Stable hash based on IDs to prevent flickering
-    const seed = (attacker.id * 17 + defender.id * 31) % 100;
-    
-    if (attacker.cultureType === 'KANJI') {
-        const p = operationPrefixesJP[seed % operationPrefixesJP.length];
-        const s = operationSuffixesJP[(seed >> 1) % operationSuffixesJP.length];
-        return p + s;
-    } else {
-        const p = operationPrefixesEN[seed % operationPrefixesEN.length];
-        const s = operationSuffixesEN[(seed >> 1) % operationSuffixesEN.length];
-        return p + s;
-    }
-}
-
-let activeTacticalLabels = [];
-
-function clearActiveTacticalLabels() {
-    activeTacticalLabels = [];
-}
-
-function getNonOverlappingY(x, y, width, height) {
-    let currentY = y;
-    let foundOverlap = true;
-    let attempts = 0;
-    const maxAttempts = 20;
-    const shiftStep = 15; // Shift up/down to find a free space
-
-    while (foundOverlap && attempts < maxAttempts) {
-        foundOverlap = false;
-        const box = {
-            left: x - width / 2 - 8,
-            right: x + width / 2 + 8,
-            top: currentY - height / 2 - 4,
-            bottom: currentY + height / 2 + 4
-        };
-
-        for (const existing of activeTacticalLabels) {
-            // Check for collision
-            const isOverlap = !(
-                box.right < existing.left ||
-                box.left > existing.right ||
-                box.bottom < existing.top ||
-                box.top > existing.bottom
-            );
-
-            if (isOverlap) {
-                foundOverlap = true;
-                // Alternate shifting up and down
-                const sign = (attempts % 2 === 0) ? -1 : 1;
-                const multiplier = Math.floor(attempts / 2) + 1;
-                currentY = y + sign * multiplier * shiftStep;
-                break;
-            }
-        }
-        attempts++;
-    }
-
-    // Record the final non-overlapping box
-    activeTacticalLabels.push({
-        left: x - width / 2 - 8,
-        right: x + width / 2 + 8,
-        top: currentY - height / 2 - 4,
-        bottom: currentY + height / 2 + 4
-    });
-
-    return currentY;
-}
-
-function drawArrowheadOnLine(ctx, x1, y1, x2, y2, color) {
-    const angle = Math.atan2(y2 - y1, x2 - x1);
-    const dist = Math.sqrt((x2 - x1)**2 + (y2 - y1)**2);
-    if (dist < 15) return;
-    
-    // Flowing arrows along the line
-    const flowOffset = (Date.now() / 40) % 40;
-    
-    ctx.save();
-    ctx.fillStyle = color;
-    ctx.setLineDash([]);
-    ctx.shadowBlur = 0;
-    
-    // Draw running arrowheads
-    for (let d = flowOffset; d < dist - 15; d += 40) {
-        const ratio = d / dist;
-        const px = x1 + (x2 - x1) * ratio;
-        const py = y1 + (y2 - y1) * ratio;
-        
-        ctx.beginPath();
-        ctx.moveTo(px, py);
-        ctx.lineTo(px - 5 * Math.cos(angle - Math.PI / 6), py - 5 * Math.sin(angle - Math.PI / 6));
-        ctx.lineTo(px - 5 * Math.cos(angle + Math.PI / 6), py - 5 * Math.sin(angle + Math.PI / 6));
-        ctx.closePath();
-        ctx.fill();
-    }
-    
-    // Tip arrowhead at the absolute end
-    ctx.beginPath();
-    ctx.moveTo(x2, y2);
-    ctx.lineTo(x2 - 9 * Math.cos(angle - Math.PI / 6), y2 - 9 * Math.sin(angle - Math.PI / 6));
-    ctx.lineTo(x2 - 9 * Math.cos(angle + Math.PI / 6), y2 - 9 * Math.sin(angle + Math.PI / 6));
-    ctx.closePath();
-    ctx.fill();
-    
-    ctx.restore();
-}
-
-function drawArrowheadAlongCurve(ctx, x1, y1, cx, cy, x2, y2, color) {
-    const getBezierPoint = (t) => {
-        const u = 1 - t;
-        return {
-            x: u * u * x1 + 2 * u * t * cx + t * t * x2,
-            y: u * u * y1 + 2 * u * t * cy + t * t * y2
-        };
-    };
-    
-    const getBezierTangent = (t) => {
-        const u = 1 - t;
-        const tx = 2 * u * (cx - x1) + 2 * t * (x2 - cx);
-        const ty = 2 * u * (cy - y1) + 2 * t * (y2 - cy);
-        return Math.atan2(ty, tx);
-    };
-
-    ctx.save();
-    ctx.fillStyle = color;
-    ctx.setLineDash([]);
-    ctx.shadowBlur = 0;
-    
-    const numArrowheads = 3;
-    const flowOffset = (Date.now() / 1500) % (1 / numArrowheads);
-    
-    for (let i = 0; i < numArrowheads; i++) {
-        const t = (flowOffset + i / numArrowheads) % 1.0;
-        if (t < 0.1 || t > 0.9) continue;
-        
-        const pos = getBezierPoint(t);
-        const angle = getBezierTangent(t);
-        
-        ctx.beginPath();
-        ctx.moveTo(pos.x, pos.y);
-        ctx.lineTo(pos.x - 5 * Math.cos(angle - Math.PI / 6), pos.y - 5 * Math.sin(angle - Math.PI / 6));
-        ctx.lineTo(pos.x - 5 * Math.cos(angle + Math.PI / 6), pos.y - 5 * Math.sin(angle + Math.PI / 6));
-        ctx.closePath();
-        ctx.fill();
-    }
-    
-    // Tip arrowhead
-    const endAngle = getBezierTangent(0.98);
-    ctx.beginPath();
-    ctx.moveTo(x2, y2);
-    ctx.lineTo(x2 - 9 * Math.cos(endAngle - Math.PI / 6), y2 - 9 * Math.sin(endAngle - Math.PI / 6));
-    ctx.lineTo(x2 - 9 * Math.cos(endAngle + Math.PI / 6), y2 - 9 * Math.sin(endAngle + Math.PI / 6));
-    ctx.closePath();
-    ctx.fill();
-    
-    ctx.restore();
-}
-
-function drawTacticalLabel(ctx, x, y, label, color) {
-    ctx.save();
-    ctx.font = 'bold 9px "Segoe UI", "Yu Gothic", "SimHei", sans-serif';
-    const textWidth = ctx.measureText(label).width;
-    const labelHeight = 13;
-    
-    // Resolve overlap (using textWidth + 12 to leave room for the LED indicator dot)
-    const deconflictedY = getNonOverlappingY(x, y, textWidth + 12, labelHeight);
-    
-    const padX = 6;
-    const padY = 3;
-    const rectX = x - textWidth / 2 - padX - 4;
-    const rectY = deconflictedY - labelHeight / 2 - padY;
-    const rectW = textWidth + padX * 2 + 8;
-    const rectH = labelHeight + padY * 2;
-
-    // 文字のカメラ追従がオフなら、地図が回ってもラベルは
-    // 画面に対して水平に保つ。オンなら地図と一緒に回る。
-    ctx.translate(x, deconflictedY);
-    ctx.rotate(labelInnerRotationRad(0, mapRotationTransform().rad));
-    ctx.translate(-x, -deconflictedY);
-    
-    // 1. Shadow glow
-    ctx.shadowColor = color;
-    ctx.shadowBlur = 6;
-    
-    // 2. Main Background Panel (Semi-transparent dark glassmorphism)
-    ctx.fillStyle = "rgba(10, 12, 16, 0.92)";
-    ctx.beginPath();
-    if (ctx.roundRect) {
-        ctx.roundRect(rectX, rectY, rectW, rectH, 3);
-    } else {
-        ctx.rect(rectX, rectY, rectW, rectH);
-    }
-    ctx.fill();
-    
-    // 3. Glowing Border
-    ctx.shadowBlur = 0; // Disable shadow for clean borders
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    if (ctx.roundRect) {
-        ctx.roundRect(rectX, rectY, rectW, rectH, 3);
-    } else {
-        ctx.rect(rectX, rectY, rectW, rectH);
-    }
-    ctx.stroke();
-    
-    // 4. Cyber HUD corner brackets (Outer visual enhancement)
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 1.5;
-    const len = 3;
-    // Top-Left
-    ctx.beginPath();
-    ctx.moveTo(rectX - 1, rectY + len);
-    ctx.lineTo(rectX - 1, rectY - 1);
-    ctx.lineTo(rectX + len, rectY - 1);
-    ctx.stroke();
-    // Bottom-Right
-    ctx.beginPath();
-    ctx.moveTo(rectX + rectW + 1, rectY + rectH - len);
-    ctx.lineTo(rectX + rectW + 1, rectY + rectH + 1);
-    ctx.lineTo(rectX + rectW - len, rectY + rectH + 1);
-    ctx.stroke();
-    
-    // 5. LED Status Dot
-    ctx.fillStyle = color;
-    ctx.beginPath();
-    ctx.arc(rectX + padX + 2, deconflictedY, 2.5, 0, Math.PI * 2);
-    ctx.fill();
-    
-    // 6. Text Label
-    ctx.fillStyle = "#ffffff";
-    ctx.textAlign = "left";
-    ctx.textBaseline = "middle";
-    ctx.fillText(label, rectX + padX + 9, deconflictedY);
-    
-    ctx.restore();
-}
-
 // 戦線の数値は小さなパネルに入れず、攻撃側・防御側それぞれの領土側に
 // 数字だけを置く。国境の上に文字が重ならないよう、黒い縁取りだけを使う。
 function drawFrontlineForceNumber(ctx, x, y, force, color) {
@@ -5772,61 +5528,6 @@ function drawLandFrontlineForceNumbers(ctx, attacker, defender, offsetX, offsetY
     });
 }
 
-function drawTacticalArrow(ctx, x1, y1, x2, y2, color, label, isAmphibious) {
-    ctx.save();
-    
-    const isRed = color.includes("255, 59, 48");
-    const baseColor = isRed ? "rgba(255, 59, 48, 0.18)" : "rgba(0, 240, 255, 0.18)";
-    const foregroundColor = color;
-    
-    let midX, midY;
-    if (isAmphibious) {
-        midX = (x1 + x2) / 2;
-        midY = (y1 + y2) / 2 - Math.abs(x1 - x2) * 0.15 - 10;
-    }
-
-    // LAYER 1: Thick translucent solid base path (representing the operations corridor)
-    ctx.strokeStyle = baseColor;
-    ctx.lineWidth = 4.5;
-    ctx.setLineDash([]);
-    ctx.beginPath();
-    if (isAmphibious) {
-        ctx.moveTo(x1, y1);
-        ctx.quadraticCurveTo(midX, midY, x2, y2);
-    } else {
-        ctx.moveTo(x1, y1);
-        ctx.lineTo(x2, y2);
-    }
-    ctx.stroke();
-
-    // LAYER 2: Thin bright animated foreground line with marching pattern and glowing drop shadow
-    ctx.strokeStyle = foregroundColor;
-    ctx.lineWidth = 1.2;
-    ctx.shadowColor = foregroundColor;
-    ctx.shadowBlur = 4;
-    ctx.setLineDash([5, 5]);
-    ctx.lineDashOffset = -Math.floor(Date.now() / 60) % 10;
-    
-    ctx.beginPath();
-    if (isAmphibious) {
-        ctx.moveTo(x1, y1);
-        ctx.quadraticCurveTo(midX, midY, x2, y2);
-    } else {
-        ctx.moveTo(x1, y1);
-        ctx.lineTo(x2, y2);
-    }
-    ctx.stroke();
-    
-    ctx.restore();
-
-    // LAYER 3: Flowing arrows along the curve / line
-    if (isAmphibious) {
-        drawArrowheadAlongCurve(ctx, x1, y1, midX, midY, x2, y2, foregroundColor);
-    } else {
-        drawArrowheadOnLine(ctx, x1, y1, x2, y2, foregroundColor);
-    }
-}
-
 function drawReinforcementLine(ctx, x1, y1, x2, y2, color) {
     ctx.save();
     ctx.strokeStyle = color;
@@ -5888,9 +5589,6 @@ function drawFrontlineForceLabel(ctx, x, y, attacker, defender, isNaval) {
 
 function renderTacticalPlans(ctx, offsetX, offsetY) {
     if (zoomLevel <= 1.2 || isDrawing) return;
-
-    // Clear active labels tracking list for the new frame
-    clearActiveTacticalLabels();
 
     // If no nation is selected, do not render any tactical plans to keep map extremely clear
     if (selectedNationId === -1) return;
@@ -9917,11 +9615,6 @@ function getAllianceSnapshot() {
     return allianceSnapshot;
 }
 
-// 支配的ブロック（領土比率最大の同盟）。年次スナップショットの値を返す。
-function getDominantBloc() {
-    return getAllianceSnapshot().dominant;
-}
-
 function maintainAlliances(nation) {
     if (!nation || nation.isDead || nation.isPuppet) return;
     [...(nation.allies || [])].forEach(allyId => {
@@ -11599,10 +11292,6 @@ function getCoolColor() {
     const coolHues = [185, 200, 215, 230, 240];
     const h = coolHues[Math.floor(Math.random() * coolHues.length)];
     return `hsl(${h}, 85%, 55%)`;
-}
-
-function makePeace(n1, n2) {
-    concludePeace(n1, n2, 'DEFAULT');
 }
 
 function managePartitionPacts() {
